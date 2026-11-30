@@ -2,6 +2,8 @@
 
 The SimpleX Chat adapter for MEDRE.
 
+Use the [SimpleX Chat setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/simplexchat.md) for the setup and verification sequence.
+
 ## Install
 
 Use [uv](https://docs.astral.sh/uv/getting-started/installation/) to install
@@ -143,7 +145,6 @@ runtime:
 adapters:
   simplexchat:
     sx:
-      adapter_kind: real
       user_id: 1
       chats: [group:7, contact:3]
       origin_label: SimpleX Chat
