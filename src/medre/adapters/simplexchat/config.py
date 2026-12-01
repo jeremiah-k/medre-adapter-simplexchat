@@ -51,7 +51,7 @@ class SimplexChatConfig:
     poll_interval_seconds: float = 1.0
     max_text_bytes: int = 16384
     origin_label: str = ""
-    relay_prefix: str = "[{origin_label}] {sender}: "
+    relay_prefix: str | None = None
 
     def validate(self) -> SimplexChatConfig:
         if problem := adapter_id_problem(self.adapter_id):
@@ -73,10 +73,11 @@ class SimplexChatConfig:
             "native_cache_dir",
             "libs_dir",
             "origin_label",
-            "relay_prefix",
         ):
             if not plain_text(getattr(self, name)):
                 raise ValueError(f"{name} must be valid text")
+        if self.relay_prefix is not None and not plain_text(self.relay_prefix):
+            raise ValueError("relay_prefix must be valid text")
         for name in (
             "command_timeout_seconds",
             "startup_timeout_seconds",
