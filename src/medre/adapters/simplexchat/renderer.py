@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from medre.adapters.metadata import project_source_fields
 from medre.core.events.canonical import CanonicalEvent
 from medre.core.events.text import select_message_body
 from medre.core.rendering.attribution import (
+    RelayAttribution,
     format_checked_relay_prefix,
     resolve_relay_attribution,
 )
@@ -19,6 +21,54 @@ from medre.core.rendering.relations import (
 from medre.core.rendering.renderer import RenderingContext, RenderingResult
 
 from .config import SimplexChatConfig, plain_text
+
+# Origin codes by source platform. The tag names the ORIGIN transport of
+# a relayed message: ``[MA]`` marks a Matrix source even on a SimpleX
+# Chat target.
+_ORIGIN_CODES: dict[str, str] = {
+    "matrix": "MA",
+    "bitchat": "BC",
+    "telegram": "TG",
+    "discord": "DS",
+    "meshcore": "MC",
+    "meshtastic": "MT",
+    "lxmf": "LX",
+    "xmpp": "XM",
+    "simplexchat": "SC",
+    "chatmail": "CM",
+}
+
+
+def _sender_fallback_label(attr: RelayAttribution, event: CanonicalEvent) -> str:
+    """Resolve the most human sender label available, never non-printable."""
+    sender = (
+        attr.source_sender_label
+        or attr.source_sender_short_label
+        or attr.source_sender_id
+        or event.source_transport_id
+        or event.source_adapter
+    )
+    if not sender.isprintable():
+        sender = (
+            attr.source_sender_id or event.source_transport_id or event.source_adapter
+        )
+    return sender
+
+
+def _composed_default_template(attr: RelayAttribution) -> str:
+    """Pick the default attribution template from projected origin data.
+
+    Foreign sources carry the origin-code tag and the ``/{origin_label}``
+    segment when a label resolved; the same transport and unknown origins
+    render the untagged sender.
+    """
+    platform = attr.source_platform
+    code = _ORIGIN_CODES.get(platform) if platform is not None else None
+    if code is None or platform == "simplexchat":
+        return "{sender}: "
+    if attr.source_origin_label:
+        return f"[{code}] {{sender}}/{{origin_label}}: "
+    return f"[{code}] {{sender}}: "
 
 
 class SimplexChatRenderer:
@@ -87,7 +137,12 @@ class SimplexChatRenderer:
             source_attribution=ctx.source_attribution,
             projected_fields=projected,
         )
-        prefix = format_checked_relay_prefix(config.relay_prefix, attr)
+        prefix_template = config.relay_prefix
+        if prefix_template is None:
+            sender = _sender_fallback_label(attr, event)
+            attr = replace(attr, source_sender_label=sender)
+            prefix_template = _composed_default_template(attr)
+        prefix = format_checked_relay_prefix(prefix_template, attr)
         if prefix.formatting_error:
             raise ValueError("Invalid SimplexChat relay prefix template")
         text = prefix.rendered_prefix + text
@@ -145,7 +200,7 @@ class SimplexChatRenderer:
                         "relay_prefix_unknown_variables": prefix.unknown_variables,
                         "relay_prefix_formatting_error": prefix.formatting_error,
                     }
-                    if config.relay_prefix
+                    if prefix_template
                     else {}
                 ),
             },

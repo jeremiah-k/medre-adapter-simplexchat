@@ -11,7 +11,7 @@ from medre.adapters.simplexchat.codec import SimplexChatCodec
 from medre.adapters.simplexchat.config import SimplexChatConfig
 from medre.adapters.simplexchat.renderer import SimplexChatRenderer
 
-DEFAULT_RELAY_PREFIX = "[{origin_label}] {sender}: "
+LEGACY_RELAY_PREFIX = "[{origin_label}] {sender}: "
 
 
 def render_context():
@@ -46,23 +46,36 @@ def test_relay_prefix_accepts_custom_templates(config, template):
     assert replace(config, relay_prefix=template).validate().relay_prefix == template
 
 
-def test_relay_prefix_default_template_is_pinned():
-    assert SimplexChatConfig("sx").relay_prefix == DEFAULT_RELAY_PREFIX
+def test_relay_prefix_default_selects_composed_attribution():
+    config = SimplexChatConfig("sx").validate()
+    assert config.relay_prefix is None
+    assert config.origin_label == ""
 
 
 def test_empty_relay_prefix_passes_validation(config):
     assert replace(config, relay_prefix="").validate().relay_prefix == ""
 
 
-@pytest.mark.parametrize("value", [True, False, 7, None])
+@pytest.mark.parametrize("value", [True, False, 7])
 def test_relay_prefix_rejects_non_text_values(config, value):
     with pytest.raises(ValueError, match="relay_prefix must be valid text"):
         replace(config, relay_prefix=value).validate()
 
 
-async def test_default_relay_prefix_prepends_resolved_variables(config):
+def test_relay_prefix_accepts_unset_for_composed_attribution(config):
+    assert replace(config, relay_prefix=None).validate().relay_prefix is None
+
+
+async def test_default_relay_prefix_renders_untagged_same_transport(config):
     event = decoded_event(config)
-    result = await prefixed_renderer(config, DEFAULT_RELAY_PREFIX).render(
+    stock = replace(config, relay_prefix=None)
+    result = await SimplexChatRenderer({"sx": stock}).render(event, render_context())
+    assert result.payload["text"] == "Alice: Hello <SimpleX> & 世界"
+
+
+async def test_legacy_fixed_template_still_works_as_custom(config):
+    event = decoded_event(config)
+    result = await prefixed_renderer(config, LEGACY_RELAY_PREFIX).render(
         event, render_context()
     )
     assert result.payload["text"] == "[Mesh] Alice: Hello <SimpleX> & 世界"
