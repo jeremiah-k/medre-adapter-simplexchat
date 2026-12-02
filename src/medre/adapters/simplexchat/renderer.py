@@ -150,7 +150,7 @@ class SimplexChatRenderer:
                         "relay_prefix_unknown_variables": prefix.unknown_variables,
                         "relay_prefix_formatting_error": prefix.formatting_error,
                     }
-                    if prefix_template != ""
+                    if prefix.template_used
                     else {}
                 ),
             },

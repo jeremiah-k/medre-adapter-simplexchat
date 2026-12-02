@@ -108,3 +108,19 @@ async def test_empty_prefix_disables_attribution(renderer):
     )
     assert result.payload["text"] == "Testing from medre"
     assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+async def test_unusable_sender_leaves_no_prefix_metadata(renderer, monkeypatch):
+    from medre.core.rendering.attribution import RelayAttribution
+
+    monkeypatch.setattr(
+        "medre.adapters.simplexchat.renderer.resolve_relay_attribution",
+        lambda *args, **kwargs: RelayAttribution(
+            source_platform="matrix",
+            source_sender_label="\x07",
+            source_sender_short_label="   ",
+        ),
+    )
+    result = await renderer.render(message(), render_context())
+    assert result.payload["text"] == "Testing from medre"
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)
