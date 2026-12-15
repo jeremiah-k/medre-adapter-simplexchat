@@ -2,7 +2,7 @@
 
 The SimpleX Chat adapter for MEDRE.
 
-Use the [SimpleX Chat setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/simplexchat.md) for the setup and verification sequence.
+Use the [setup guide](docs/setup.md) for the setup and verification sequence.
 
 ## Install
 
@@ -37,152 +37,38 @@ For Git development sources, select immutable revisions; existing saved Git
 requests and catalogs retain their sources. See the
 [adapter installation guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/adapter-installation.md).
 
-## Provision a dedicated profile
+## Set up
 
 Setup proceeds in stages: prerequisites, explicit provisioning commands, then
-configuration and verification. Provisioning always contacts the
-native service; initialization is explicit and starting MEDRE does not silently
-create a SimpleX identity. `medre config native` renders this journey
-informationally on cores with the typed setup-guidance seam; it never
-provisions this transport — use the `medre adapter simplexchat` commands
-below, and see
+configuration and verification. Stop MEDRE before profile commands: MEDRE
+commands exclusively lock the profile and must not race a running relay. Pick
+one `--adapter` ID (the examples use `sx`) and reuse the same selection for
+setup and runtime.
+
+Provisioning always contacts the native service; initialization is explicit
+and starting MEDRE does not silently create a SimpleX identity. `medre config
+native` renders this journey informationally on cores with the typed
+setup-guidance seam; it never provisions this transport — use the
+`medre adapter simplexchat` commands, and see
 [adapter maintenance](docs/dev/adapter-maintenance.md) for the seam contract.
-
-> The commands in this journey use `--adapter sx` as an **example** instance.
-> Replace that value consistently with the actual configured adapter ID before
-> running commands. `medre config native` displays instructions only; it does
-> not substitute IDs, provision accounts, or create a bridge.
-
-### Stage 1: prerequisites
-
-- Stop MEDRE before profile commands. MEDRE commands exclusively lock the
-  profile; unrelated SimpleX clients do not honor this lock and must not open
-  it concurrently. The profile is dedicated to one MEDRE adapter and one
-  active native user.
-- Pick one `--adapter` ID (the examples use `sx`) and, when overriding storage,
-  one `--database-prefix`. Use the same selection for setup and runtime.
-  Profiles default to MEDRE's private instance state directory under
-  `adapters/sx/simplexchat/profile`; `MEDRE_HOME` and XDG paths are honored.
-- The pinned official `simplex-chat` SDK downloads its native library
-  on first initialization; `libs_dir` selects an existing official native
-  library directory instead.
-
-### Stage 2: explicit provisioning commands
-
-Run the adapter's own commands in order. In a uv deployment project, prefix
-each with `uv run --locked`; the standalone `medre-simplexchat` entry point
-takes the same arguments.
+`medre config native` displays instructions only; it does not substitute IDs,
+provision accounts, or create a bridge.
 
 ```bash
 medre adapter simplexchat init --adapter sx --name 'MEDRE bridge'
 medre adapter simplexchat join --adapter sx
 medre adapter simplexchat groups --adapter sx --json
+medre adapter simplexchat accept-group --adapter sx --group-id 7
 ```
 
-`init` creates the private bot profile and its active native user. `join`
-prompts for a private contact or group connection link without echoing it;
-use `--link-stdin` for automation. A requested connection is persisted, and
-the command keeps native networking active for up to `--wait-seconds` (60 by
-default). The remote peer may need to approve.
-
-The profile can also originate connections. `create-address --adapter sx --out PATH`
-creates or retains the profile's contact address and sets auto-accept using the
-bot's normal profile (not a business address). This does not reject incognito
-remote peers. `create-link --adapter sx --group-id ID --out PATH` creates or
-exports the existing member-role invitation for a local group reported by
-`groups`. Existing links with another role are refused, not changed. The
-`address_created` and `group_link_created` result fields indicate whether a new
-native link was created, not whether export succeeded on a prior invocation.
-
-Both export commands require POSIX owner-only file permissions. Use an
-operator-controlled output directory on a filesystem that enforces them.
-The command writes a fresh `0600` file and atomically replaces the destination
-entry, including a symlink entry without following its target. It does not
-modify an existing inode, even if it has other hard links or open readers.
-Link material is never printed. If export fails after native creation,
-correct `--out` and repeat the same command against the same profile and group;
-the existing link is retained. An interrupted process may leave an owner-only
-temporary file in the output directory. Treat it as private too.
-Peers complete the connection while `connect --adapter sx` keeps native
-networking active. Group-link joins may complete without a separate approval
-step. Configure and verify native admission policy separately if approval is
-required; these commands do not enforce it.
-
-Provisioning completes with explicit actions. `accept-group --adapter sx --group-id ID`
-accepts an invited group, `connect --adapter sx` resumes pending native
-connections for a bounded interval, and
-`create-group --adapter sx --name 'Bridge room'` creates a bot-owned group.
-`contacts --adapter sx` lists direct chat IDs from the same profile.
-
-### Verification
-
-Read each result at its true evidence level:
-
-- `groups` and `contacts` print the profile's native listings. A connection
-  observation does not establish group membership; the command output itself
-  states that a connected contact does not prove group membership. Accept an
-  invited group with `accept-group --adapter sx --group-id ID` before routing
-  it, and use `connect --adapter sx` again when a request stays pending.
-- Group/member/contact IDs are local to this dedicated profile; they are not
-  global SimpleX identities.
-- `create-address` and `create-link` prove local native state only. The written
-  link is the capability to connect, so keep its owner-only file private.
-  Inspect native membership and admission policy independently; a group-link
-  join may be accepted automatically. Creating or exporting a link is not
-  relay acceptance, delivery, or read evidence.
-- A linked contact is not an independently witnessed delivery. Nothing above
-  proves a peer received a message: outbound acceptance confirms only the
-  native local queue, and health describes the local native session, not peer
-  reachability. See [Delivery and recovery](#delivery-and-recovery).
-
-## Configure
-
-Use IDs from this profile's `groups` or `contacts` output:
-
-```yaml
-runtime:
-  adapter_start_timeout_seconds: 120
-adapters:
-  simplexchat:
-    sx:
-      user_id: 1
-      chats: [group:7, contact:3]
-      origin_label: SimpleX Chat
-routes: {}
-```
-
-`adapter_start_timeout_seconds` bounds the complete adapter start; the native
-session needs that headroom, and large retained histories can need more.
-Routes use explicit channel strings such as `source_channel: "group:7"` and
-`dest_channel: "group:7"`. Both source and destination channels must be
-allowlisted. Ordinary active
-groups and accepted active contacts are supported; private group support
-conversations are excluded. This example configures only one adapter;
-add a second adapter and explicit route legs with `medre config bridge`.
-Run `medre config check` and `medre routes plan` before starting; these
-offline checks do not prove native acceptance or recipient delivery. For
-storage, cache, and library overrides, see the
-[SimpleX Chat setup guide](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/simplexchat.md).
-
-Set an encrypted profile's key with `MEDRE_ADAPTER__SX__DATABASE_KEY`; keep it
-out of YAML and arguments. `database_prefix` and `state_dir` override private
-storage. On Linux, `native_cache_dir` controls the SDK cache through XDG; on
-other systems the SDK uses its platform cache. `libs_dir` selects an existing
-official native library directory on any supported platform. When a runtime
-YAML exists, `--config bridge.yaml --adapter sx` selects its profile and
-honors MEDRE's environment overrides.
-
-## Verify
-
-Confirm the installed adapter and the saved configuration resolve:
-
-```bash
-medre adapters check --config connections.yaml
-```
-
-The setup guide's
-[Verify](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/simplexchat.md#verify)
-section shows the bridge checks, recovery behavior, and evidence levels.
+The profile can also originate connections (`create-address`, `create-link`)
+and create its own groups; profile results prove local native state at their
+own evidence levels — a linked contact is not an independently witnessed
+delivery, and nothing above proves a peer received a message. See
+[Delivery and recovery](#delivery-and-recovery) for behavior, and the
+[setup guide](docs/setup.md) for every step, its evidence level, the
+`connections.yaml` configuration, bridge verification, the options table, and
+troubleshooting.
 
 ## Delivery and recovery
 
