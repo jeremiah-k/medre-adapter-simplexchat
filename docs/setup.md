@@ -117,8 +117,9 @@ a routed conversation must be allowlisted: ordinary active groups and
 accepted active contacts are supported; private group support conversations
 are excluded. IDs belong to this profile and are not global SimpleX
 identities. The default profile prefix is
-`{state}/adapters/sx/simplexchat/profile`; use the same `--adapter` and any
-`--database-prefix` override during setup and runtime. After saving YAML,
+`{state}/adapters/{adapter-id}/simplexchat/profile`; for the `sx` example it
+is `{state}/adapters/sx/simplexchat/profile`. Use the same `--adapter` and
+any `--database-prefix` override during setup and runtime. After saving YAML,
 `--config connections.yaml --adapter sx` selects its profile and environment
 overrides.
 
@@ -189,21 +190,21 @@ direct-contact and worker-death recovery.
 
 ## Options
 
-| Key                       | Default                                   | What it changes                                            | When to touch it                                       |
-| ------------------------- | ----------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------ |
-| `user_id`                 | `1`                                       | Which native user of the profile is used                   | Multi-user profiles                                    |
-| `chats`                   | empty                                     | Allowlisted `group:ID` / `contact:ID` conversations routed | Every bridged conversation; discovered IDs only        |
-| `database_prefix`         | `{state}/adapters/sx/simplexchat/profile` | Native profile database location                           | Custom state layouts; keep setup and runtime identical |
-| `database_key`            | empty                                     | Encryption key for an encrypted profile; sensitive         | Encrypted profiles, via the environment override       |
-| `state_dir`               | resolved state directory                  | Base directory for adapter state                           | Custom state layouts                                   |
-| `native_cache_dir`        | adapter default                           | Native library cache location                              | Non-standard installs                                  |
-| `libs_dir`                | SDK default                               | Existing native library installation                       | Offline or preinstalled libraries                      |
-| `command_timeout_seconds` | `30.0`                                    | Bound per native command                                   | Slow hosts                                             |
-| `startup_timeout_seconds` | `90.0`                                    | Native session start budget                                | Large retained history                                 |
-| `poll_interval_seconds`   | `1.0`                                     | Interval between inbound polls                             | Latency versus load                                    |
-| `max_text_bytes`          | `16384`                                   | UTF-8 byte budget for rendered outbound text               | Destination text budgets                               |
-| `origin_label`            | empty                                     | Prefix identifying this origin on the other side           | Labeling in mixed bridges                              |
-| `relay_prefix`            | unset (composed attribution)              | Custom rendering template for relayed text                 | Custom presentation                                    |
+| Key                       | Default                                             | What it changes                                            | When to touch it                                       |
+| ------------------------- | --------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------ |
+| `user_id`                 | `1`                                                 | Which native user of the profile is used                   | Multi-user profiles                                    |
+| `chats`                   | empty                                               | Allowlisted `group:ID` / `contact:ID` conversations routed | Every bridged conversation; discovered IDs only        |
+| `database_prefix`         | `{state}/adapters/{adapter-id}/simplexchat/profile` | Native profile database location                           | Custom state layouts; keep setup and runtime identical |
+| `database_key`            | empty                                               | Encryption key for an encrypted profile; sensitive         | Encrypted profiles, via the environment override       |
+| `state_dir`               | resolved state directory                            | Base directory for adapter state                           | Custom state layouts                                   |
+| `native_cache_dir`        | adapter default                                     | Native library cache location                              | Non-standard installs                                  |
+| `libs_dir`                | SDK default                                         | Existing native library installation                       | Offline or preinstalled libraries                      |
+| `command_timeout_seconds` | `30.0`                                              | Bound per native command                                   | Slow hosts                                             |
+| `startup_timeout_seconds` | `90.0`                                              | Native session start budget                                | Large retained history                                 |
+| `poll_interval_seconds`   | `1.0`                                               | Interval between inbound polls                             | Latency versus load                                    |
+| `max_text_bytes`          | `16384`                                             | UTF-8 byte budget for rendered outbound text               | Destination text budgets                               |
+| `origin_label`            | empty                                               | Prefix identifying this origin on the other side           | Labeling in mixed bridges                              |
+| `relay_prefix`            | unset (composed attribution)                        | Custom rendering template for relayed text                 | Custom presentation                                    |
 
 The `runtime.adapter_start_timeout_seconds` value bounds the whole adapter
 start; raise it together with `startup_timeout_seconds` for large profiles.
