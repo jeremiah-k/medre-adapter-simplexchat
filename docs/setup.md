@@ -34,10 +34,10 @@ point takes the same arguments in that environment. See
 
 Provisioning always contacts the native service; initialization is explicit
 and starting MEDRE does not silently create a SimpleX identity.
-`medre config native --transport simplexchat` renders this journey
-informationally on cores with the typed setup-guidance seam; it never
-provisions this transport — use the `medre adapter simplexchat` commands
-below. The commands use `--adapter sx` as an **example** instance: replace
+`medre config native --transport simplexchat --adapter-id sx --output native-setup.yaml` renders this journey informationally on cores with the
+typed setup-guidance seam; the render writes no file and never provisions
+this transport — use the `medre adapter simplexchat` commands below. The
+commands use `--adapter sx` as an **example** instance: replace
 that value consistently with the actual configured adapter ID before running
 commands, and see
 [adapter maintenance](dev/adapter-maintenance.md) for the seam contract.
@@ -117,8 +117,9 @@ a routed conversation must be allowlisted: ordinary active groups and
 accepted active contacts are supported; private group support conversations
 are excluded. IDs belong to this profile and are not global SimpleX
 identities. The default profile prefix is
-`{state}/adapters/sx/simplexchat/profile`; use the same `--adapter` and any
-`--database-prefix` override during setup and runtime. After saving YAML,
+`{state}/adapters/{adapter-id}/simplexchat/profile`; for the `sx` example it
+is `{state}/adapters/sx/simplexchat/profile`. Use the same `--adapter` and
+any `--database-prefix` override during setup and runtime. After saving YAML,
 `--config connections.yaml --adapter sx` selects its profile and environment
 overrides.
 
@@ -129,8 +130,9 @@ library directory on any supported platform. For an encrypted profile, set
 the key with `MEDRE_ADAPTER__SX__DATABASE_KEY` rather than placing it in
 YAML or arguments.
 
-This example configures only one adapter; add a second adapter instance and
-explicit route legs with `medre config bridge`.
+This example configures only one adapter. A bridge needs two enabled adapter
+instances with explicit route legs: add the second instance first (see
+[Verify](#verify)), then build the routes with `medre config bridge`.
 
 ## Verify
 
@@ -140,10 +142,24 @@ Confirm the installed adapter and the saved configuration resolve:
 medre adapters check --config connections.yaml
 ```
 
-Add another adapter instance, then build and inspect the bridge:
+`medre config bridge` refuses a file with fewer than two enabled adapter
+instances, so create the second instance first. For a provider that
+declares a native setup form, answer its prompts and it writes the merged
+private file:
 
 ```bash
-medre config bridge --config connections.yaml --output bridge.yaml
+medre config native --transport PROVIDER --adapter-id NEW_ID --config connections.yaml --output connections-2.yaml
+```
+
+Entered values, including secrets, are stored in the private output file;
+`connections.yaml` is left unchanged. For a provider without a native form,
+copy `connections.yaml` to the new file and add that instance's connection
+block under `adapters:` by hand. Confirm the file holding both instances
+resolves, then build and inspect the bridge:
+
+```bash
+medre adapters check --config connections-2.yaml
+medre config bridge --config connections-2.yaml --output bridge.yaml
 medre config check --config bridge.yaml
 medre routes plan --config bridge.yaml
 medre run --config bridge.yaml
@@ -189,21 +205,21 @@ direct-contact and worker-death recovery.
 
 ## Options
 
-| Key                       | Default                                   | What it changes                                            | When to touch it                                       |
-| ------------------------- | ----------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------ |
-| `user_id`                 | `1`                                       | Which native user of the profile is used                   | Multi-user profiles                                    |
-| `chats`                   | empty                                     | Allowlisted `group:ID` / `contact:ID` conversations routed | Every bridged conversation; discovered IDs only        |
-| `database_prefix`         | `{state}/adapters/sx/simplexchat/profile` | Native profile database location                           | Custom state layouts; keep setup and runtime identical |
-| `database_key`            | empty                                     | Encryption key for an encrypted profile; sensitive         | Encrypted profiles, via the environment override       |
-| `state_dir`               | resolved state directory                  | Base directory for adapter state                           | Custom state layouts                                   |
-| `native_cache_dir`        | adapter default                           | Native library cache location                              | Non-standard installs                                  |
-| `libs_dir`                | SDK default                               | Existing native library installation                       | Offline or preinstalled libraries                      |
-| `command_timeout_seconds` | `30.0`                                    | Bound per native command                                   | Slow hosts                                             |
-| `startup_timeout_seconds` | `90.0`                                    | Native session start budget                                | Large retained history                                 |
-| `poll_interval_seconds`   | `1.0`                                     | Interval between inbound polls                             | Latency versus load                                    |
-| `max_text_bytes`          | `16384`                                   | UTF-8 byte budget for rendered outbound text               | Destination text budgets                               |
-| `origin_label`            | empty                                     | Prefix identifying this origin on the other side           | Labeling in mixed bridges                              |
-| `relay_prefix`            | unset (composed attribution)              | Custom rendering template for relayed text                 | Custom presentation                                    |
+| Key                       | Default                                             | What it changes                                            | When to touch it                                       |
+| ------------------------- | --------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------ |
+| `user_id`                 | `1`                                                 | Which native user of the profile is used                   | Multi-user profiles                                    |
+| `chats`                   | empty                                               | Allowlisted `group:ID` / `contact:ID` conversations routed | Every bridged conversation; discovered IDs only        |
+| `database_prefix`         | `{state}/adapters/{adapter-id}/simplexchat/profile` | Native profile database location                           | Custom state layouts; keep setup and runtime identical |
+| `database_key`            | empty                                               | Encryption key for an encrypted profile; sensitive         | Encrypted profiles, via the environment override       |
+| `state_dir`               | resolved state directory                            | Base directory for adapter state                           | Custom state layouts                                   |
+| `native_cache_dir`        | adapter default                                     | Native library cache location                              | Non-standard installs                                  |
+| `libs_dir`                | SDK default                                         | Existing native library installation                       | Offline or preinstalled libraries                      |
+| `command_timeout_seconds` | `30.0`                                              | Bound per native command                                   | Slow hosts                                             |
+| `startup_timeout_seconds` | `90.0`                                              | Native session start budget                                | Large retained history                                 |
+| `poll_interval_seconds`   | `1.0`                                               | Interval between inbound polls                             | Latency versus load                                    |
+| `max_text_bytes`          | `16384`                                             | UTF-8 byte budget for rendered outbound text               | Destination text budgets                               |
+| `origin_label`            | empty                                               | Prefix identifying this origin on the other side           | Labeling in mixed bridges                              |
+| `relay_prefix`            | unset (composed attribution)                        | Custom rendering template for relayed text                 | Custom presentation                                    |
 
 The `runtime.adapter_start_timeout_seconds` value bounds the whole adapter
 start; raise it together with `startup_timeout_seconds` for large profiles.

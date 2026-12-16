@@ -147,9 +147,16 @@ setup-guidance seam contract — lives in
 Run tests from a development environment containing core and this adapter:
 
 ```bash
-python -m pytest -q
-python -m simplex_chat install
-python -m pytest -q -m "simplexchat_sdk and not local_integration and not soak and not live and not hardware and not docker"
+uv sync --project ../medre --locked --extra dev
+uv run --project ../medre --no-sync medre dev sync --project ../medre --no-sdk simplexchat --editable simplexchat=.
+uv run --project ../medre --no-sync medre dev test --project ../medre --editable simplexchat=. simplexchat -- -q
+```
+
+For native SDK contracts, explicitly replace the SDK-free selection:
+
+```bash
+uv run --project ../medre --no-sync medre dev sync --project ../medre --sdk simplexchat --editable simplexchat=.
+uv run --project ../medre --no-sync medre dev test --project ../medre --editable simplexchat=. simplexchat -- -m "simplexchat_sdk and not local_integration and not soak and not live and not hardware and not docker"
 ```
 
 The default suite uses deterministic SDK boundaries and real subprocess ownership
