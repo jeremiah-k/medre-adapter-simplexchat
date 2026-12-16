@@ -38,9 +38,9 @@ qualification profiles may be retained to establish correlation and exact
 rendering. Use only synthetic identities and redact unrelated history. Do not advance
 MEDRE's immutable compatibility pin or extend native reply advertising until a separate release review approves the results.
 
-Mixed-installation restore, sustained BLE/radio tests and LXMF direct-link
-investigation remain independent release gates; this campaign does not qualify
-them or change the transport retry policy.
+Mixed-installation restore and the independent two-profile recipient tier
+remain separate release gates; this campaign does not qualify them or change
+the transport retry policy.
 
 Choose the expected immutable revisions from the qualification plan independently
 of the evidence record. The checker refuses records for other revisions, unknown
