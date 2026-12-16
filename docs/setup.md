@@ -130,8 +130,9 @@ library directory on any supported platform. For an encrypted profile, set
 the key with `MEDRE_ADAPTER__SX__DATABASE_KEY` rather than placing it in
 YAML or arguments.
 
-This example configures only one adapter; add a second adapter instance and
-explicit route legs with `medre config bridge`.
+This example configures only one adapter. A bridge needs two enabled adapter
+instances with explicit route legs: add the second instance first (see
+[Verify](#verify)), then build the routes with `medre config bridge`.
 
 ## Verify
 
@@ -141,10 +142,24 @@ Confirm the installed adapter and the saved configuration resolve:
 medre adapters check --config connections.yaml
 ```
 
-Add another adapter instance, then build and inspect the bridge:
+`medre config bridge` refuses a file with fewer than two enabled adapter
+instances, so create the second instance first. For a provider that
+declares a native setup form, answer its prompts and it writes the merged
+private file:
 
 ```bash
-medre config bridge --config connections.yaml --output bridge.yaml
+medre config native --transport PROVIDER --adapter-id NEW_ID --config connections.yaml --output connections-2.yaml
+```
+
+Entered values, including secrets, are stored in the private output file;
+`connections.yaml` is left unchanged. For a provider without a native form,
+copy `connections.yaml` to the new file and add that instance's connection
+block under `adapters:` by hand. Confirm the file holding both instances
+resolves, then build and inspect the bridge:
+
+```bash
+medre adapters check --config connections-2.yaml
+medre config bridge --config connections-2.yaml --output bridge.yaml
 medre config check --config bridge.yaml
 medre routes plan --config bridge.yaml
 medre run --config bridge.yaml
