@@ -34,10 +34,10 @@ point takes the same arguments in that environment. See
 
 Provisioning always contacts the native service; initialization is explicit
 and starting MEDRE does not silently create a SimpleX identity.
-`medre config native --transport simplexchat` renders this journey
-informationally on cores with the typed setup-guidance seam; it never
-provisions this transport — use the `medre adapter simplexchat` commands
-below. The commands use `--adapter sx` as an **example** instance: replace
+`medre config native --transport simplexchat --adapter-id sx --output native-setup.yaml` renders this journey informationally on cores with the
+typed setup-guidance seam; the render writes no file and never provisions
+this transport — use the `medre adapter simplexchat` commands below. The
+commands use `--adapter sx` as an **example** instance: replace
 that value consistently with the actual configured adapter ID before running
 commands, and see
 [adapter maintenance](dev/adapter-maintenance.md) for the seam contract.
