@@ -241,7 +241,11 @@ class SimplexChatCodec:
                 transport=TransportMetadata(
                     protocol="simplexchat",
                     substrate="ip",
-                    signature_valid=_MSG_VERIFIED_SIGNATURE.get(msg_verified),
+                    signature_valid=(
+                        None
+                        if msg_verified is None
+                        else _MSG_VERIFIED_SIGNATURE.get(msg_verified)
+                    ),
                 ),
                 native=NativeMetadata(data={"simplexchat": native}),
             ),
