@@ -134,6 +134,11 @@ This example configures only one adapter. A bridge needs two enabled adapter
 instances with explicit route legs: add the second instance first (see
 [Verify](#verify)), then build the routes with `medre config bridge`.
 
+Complete bridge files pairing SimpleX Chat with the other transports live
+in [bridge configuration examples](../examples/README.md); each carries
+`runtime.adapter_start_timeout_seconds: 120` for the native session's
+startup budget.
+
 ## Verify
 
 Confirm the installed adapter and the saved configuration resolve:

@@ -70,6 +70,11 @@ delivery, and nothing above proves a peer received a message. See
 `connections.yaml` configuration, bridge verification, the options table, and
 troubleshooting.
 
+Complete bridge files pairing SimpleX Chat with the mesh, off-grid, and
+privacy transports live in [bridge configuration
+examples](examples/README.md); copy one into a private file and replace its
+placeholder conversation IDs with values discovered from your profile.
+
 ## Delivery and recovery
 
 Text is rendered with MEDRE's relay attribution. When the official client
