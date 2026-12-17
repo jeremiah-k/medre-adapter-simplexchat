@@ -1,0 +1,28 @@
+runtime:
+  name: chatmail-simplexchat
+  adapter_start_timeout_seconds: 120
+
+storage:
+  backend: sqlite
+
+adapters:
+  chatmail:
+    chatmail_bridge:
+      account_id: 1
+      chats: [12]
+      origin_label: Chatmail
+  simplexchat:
+    simplexchat_bridge:
+      user_id: 1
+      chats: ["group:7"]
+      origin_label: SimpleX Chat
+
+routes:
+  chatmail_simplexchat:
+    source_adapters: [chatmail_bridge]
+    dest_adapters: [simplexchat_bridge]
+    source_channel: "12"
+    dest_channel: "group:7"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

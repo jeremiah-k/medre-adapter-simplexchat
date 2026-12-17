@@ -1,0 +1,27 @@
+runtime:
+  name: bitchat-simplexchat
+  adapter_start_timeout_seconds: 120
+
+storage:
+  backend: sqlite
+
+adapters:
+  bitchat:
+    nearby:
+      connection_type: subprocess
+      backend_command: [/opt/litchat/litchat, --headless-mesh]
+  simplexchat:
+    simplexchat_bridge:
+      user_id: 1
+      chats: ["group:7"]
+      origin_label: SimpleX Chat
+
+routes:
+  bitchat_simplexchat:
+    source_adapters: [nearby]
+    dest_adapters: [simplexchat_bridge]
+    source_channel: "#mesh"
+    dest_channel: "group:7"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
