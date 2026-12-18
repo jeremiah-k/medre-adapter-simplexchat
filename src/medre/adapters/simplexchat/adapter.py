@@ -226,13 +226,17 @@ class SimplexChatAdapter(AdapterContract):
                         # actor is unknowable, so admitting them would
                         # fabricate message.deleted for a local hide.
                         missed = []
+                        skip_seals: list[tuple[int, str]] = []
                         for row in rows:
                             kind = codec.mutation_kind(row["meta"])
                             if kind == "deleted" and not self._recoverable_moderation(
                                 row["meta"], info
                             ):
-                                self._skip_history_deletion(
-                                    inbox, channel, row["meta"]["itemId"]
+                                self._record_history_deletion_skip(
+                                    inbox,
+                                    channel,
+                                    row["meta"]["itemId"],
+                                    skip_seals,
                                 )
                                 continue
                             if (
@@ -240,6 +244,12 @@ class SimplexChatAdapter(AdapterContract):
                                 or kind is not None
                             ):
                                 missed.append(row)
+                        if skip_seals:
+                            # Deliberately excluded rows seal with the page
+                            # batch, not one synchronous commit per skip.
+                            inbox.mutation_admitted_many(
+                                channel, skip_seals, consume_item=False
+                            )
                         if missed:
                             missed_pages.append(before)
                     else:
@@ -271,10 +281,7 @@ class SimplexChatAdapter(AdapterContract):
                                 if revision is not None:
                                     sealed.append((item_id, revision))
                         inbox.admitted_many(channel, admitted_ids)
-                        for item_id, revision in sealed:
-                            inbox.mutation_admitted(
-                                channel, item_id, revision, consume_item=False
-                            )
+                        inbox.mutation_admitted_many(channel, sealed, consume_item=False)
                     if len(rows) < 64:
                         break
                     before = rows[0]["meta"]["itemId"]
@@ -291,10 +298,15 @@ class SimplexChatAdapter(AdapterContract):
                     page_info, missed = await self._history(channel, anchor)
                     self._validate_conversation(page_info, channel)
                     admitted = []
+                    sealed: list[tuple[int, str]] = []
                     for row in missed:
                         try:
                             item_id = await self._ingest(
-                                page_info, row, "recovered", checkpoint=False
+                                page_info,
+                                row,
+                                "recovered",
+                                checkpoint=False,
+                                seals=sealed,
                             )
                         except NativeItemVersionUnavailable:
                             # An unverified lookup stays retryable, so the row
@@ -309,7 +321,11 @@ class SimplexChatAdapter(AdapterContract):
                             continue
                         if item_id is not None:
                             admitted.append(item_id)
+                    # Completed revisions and their consumed IDs seal in one
+                    # page transaction; a crash replays the page under the
+                    # same canonical UUIDs.
                     inbox.admitted_many(channel, admitted)
+                    inbox.mutation_admitted_many(channel, sealed, consume_item=True)
                 inbox.initialize(channel)
                 await self._checkpoint(channel)
             await session.call("start")
@@ -354,13 +370,18 @@ class SimplexChatAdapter(AdapterContract):
             and deleter_id != local_id
         )
 
-    def _skip_history_deletion(
-        self, inbox: InboxLedger, channel: str, item_id: int
+    def _record_history_deletion_skip(
+        self,
+        inbox: InboxLedger,
+        channel: str,
+        item_id: int,
+        seals: list[tuple[int, str]],
     ) -> None:
-        """Record one history deletion the recovery filter cannot attribute.
+        """Evidence-count one history deletion the filter cannot attribute.
 
-        The skip is evidence-counted and sealed once; later restarts see the
-        recorded ``deleted`` revision and stay silent.
+        The skip is counted immediately and sealed with its page's batch;
+        later restarts see the recorded ``deleted`` revision and stay
+        silent.
         """
         if inbox.mutation_seen(channel, item_id, "deleted"):
             return
@@ -371,7 +392,7 @@ class SimplexChatAdapter(AdapterContract):
             item_id,
             channel,
         )
-        inbox.mutation_admitted(channel, item_id, "deleted", consume_item=False)
+        seals.append((item_id, "deleted"))
 
     async def _baseline_revision(self, channel: str, item_id: int) -> str | None:
         """Resolve one baseline edit row's revision without failing startup.
@@ -493,6 +514,7 @@ class SimplexChatAdapter(AdapterContract):
         *,
         checkpoint: bool = True,
         edit: _EditResolution | None = None,
+        seals: list[tuple[int, str]] | None = None,
     ) -> int | None:
         codec = self.codec
         inbox = self.inbox
@@ -564,7 +586,13 @@ class SimplexChatAdapter(AdapterContract):
         # transaction: native IDs are monotonic per conversation, so no later
         # row can reintroduce the original message.created for it.
         if revision is not None:
-            inbox.mutation_admitted(channel, item_id, revision, consume_item=True)
+            if seals is None:
+                # Live ingress keeps the per-record transaction.
+                inbox.mutation_admitted(channel, item_id, revision, consume_item=True)
+            else:
+                # Recovery batches completed revisions into one page
+                # transaction; only rows whose admission succeeded join it.
+                seals.append((item_id, revision))
         elif checkpoint:
             inbox.admitted(channel, item_id)
         return item_id

@@ -262,6 +262,33 @@ class InboxLedger:
                     (self.profile, channel, item),
                 )
 
+    def mutation_admitted_many(
+        self, channel: str, revisions: list[tuple[int, str]], *, consume_item: bool
+    ) -> None:
+        """Seal one history page's completed revisions in one commit.
+
+        Recovery batches like ``admitted_many``: the ledger runs with
+        ``synchronous=FULL``, so a page of mutations must not pay one
+        synchronous commit per row. A crash lands none of the page's
+        seals, and replay re-admits their events under the same canonical
+        UUIDs before resealing. Live ingress keeps the per-record
+        transaction of ``mutation_admitted``.
+        """
+        if not revisions:
+            return
+        with self.db:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO mutations VALUES (?,?,?,?)",
+                (
+                    (self.profile, channel, item, revision)
+                    for item, revision in revisions
+                ),
+            )
+            if consume_item:
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
+                    ((self.profile, channel, item) for item, _ in revisions),
+                )
     def initialized(self, channel: str) -> bool:
         return (
             self.db.execute(

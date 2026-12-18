@@ -17,7 +17,7 @@ from conftest import (
 from medre.core.contracts.adapter import AdapterPermanentError
 
 from medre.adapters.simplexchat.adapter import SimplexChatAdapter
-from medre.adapters.simplexchat.state import ProfileLease
+from medre.adapters.simplexchat.state import InboxLedger, ProfileLease
 
 
 def test_exclusive_profile_namespace_survives_ownership_release(config):
@@ -267,6 +267,71 @@ async def test_restart_recovers_edited_rows_without_created_backfill_or_repeat(
         assert not ctx.admit_inbound.called
     finally:
         await replayed.stop()
+
+
+async def test_recovery_ledger_writes_batch_by_history_page(
+    config, context, monkeypatch
+):
+    """Baseline sealing, recovery replay and skip seals commit per page.
+
+    The ledger runs with ``synchronous=FULL``, so one synchronous commit
+    per recovered mutation stalls the page: completed revisions and their
+    consumed IDs batch into one page transaction, like the recovered ID
+    writes already do. Live ingress keeps the per-record transaction.
+    """
+    ctx, _ = context
+    calls: list[str] = []
+    real_single = InboxLedger.mutation_admitted
+    real_many = getattr(InboxLedger, "mutation_admitted_many", None)
+
+    def spy_single(self, channel, item_id, revision, *, consume_item):
+        calls.append(f"single:{item_id}:{revision}")
+        return real_single(self, channel, item_id, revision, consume_item=consume_item)
+
+    def spy_many(self, channel, revisions, *, consume_item):
+        calls.append(f"many:{len(revisions)}:{consume_item}")
+        return real_many(self, channel, revisions, consume_item=consume_item)
+
+    monkeypatch.setattr(InboxLedger, "mutation_admitted", spy_single)
+    monkeypatch.setattr(InboxLedger, "mutation_admitted_many", spy_many, raising=False)
+
+    def commits():
+        return [call for call in calls if call.startswith("many")]
+
+    # First use: the baseline seals its edit revision in the page batch.
+    baseline = SimplexChatAdapter(
+        config,
+        session_factory=lambda _: NativeSession(config, [item(10), edited_item(20)]),
+    )
+    await baseline.start(ctx)
+    baseline_inbox = baseline.inbox
+    await baseline.stop()
+    assert commits() == ["many:1:False"]
+    assert not [call for call in calls if call.startswith("single")]
+    assert baseline_inbox.mutation_seen("group:1", 20, "edited:v20")
+    calls.clear()
+
+    # Restart: discovery seals the unattributable deletion and the replay
+    # seals the admitted edit, each batched once per page.
+    rows = [
+        item(10),
+        edited_item(10, text="newer"),
+        deleted_item(40),
+    ]
+    session = NativeSession(config, rows, versions={10: [version(13, "newer")]})
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        assert ctx.admit_inbound.call_args.args[0].event_kind == "message.edited"
+        assert adapter.recovery_deletion_skips == 1
+        assert adapter.inbox.mutation_seen("group:1", 10, "edited:v13")
+        assert adapter.inbox.contains("group:1", 10)
+        assert adapter.inbox.mutation_seen("group:1", 40, "deleted")
+        assert sorted(commits()) == ["many:1:False", "many:1:True"]
+        assert not [call for call in calls if call.startswith("single")]
+    finally:
+        await adapter.stop()
 
 
 async def test_failed_admission_keeps_the_resolved_edit_stable(config, context):
