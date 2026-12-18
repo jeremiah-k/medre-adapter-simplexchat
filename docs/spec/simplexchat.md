@@ -105,7 +105,11 @@ hide and a remote delete are indistinguishable — so restart recovery skips
 them with a recorded evidence counter instead of fabricating `message.deleted`;
 a `moderated` history deletion recovers only when its `byGroupMember.memberId`
 differs from the conversation's own `membership.memberId` (the one
-attributable case), and `blocked`/`blockedByAdmin` rows stay excluded. The
+attributable case) and the item is already in the created-admission ledger:
+the client also stores moderation-at-arrival rows whose history shape is
+indistinguishable from a later moderation of a visible item, and the ledger
+is the prior-visibility evidence a history row cannot carry — everything
+else skips and seals, and `blocked`/`blockedByAdmin` rows stay excluded. The
 live `chatItemsDeleted` (`byUser=False`) path is unchanged and still admits
 `message.deleted`. Group history order MUST NOT be treated as increasing native
 item-ID order. Core admission precedes processed-ID persistence; failure leaves

@@ -856,6 +856,62 @@ async def test_moderated_deletions_by_another_member_recover_exactly_once(
         await third.stop()
 
 
+async def test_moderation_recovery_requires_prior_admission(config, context):
+    """A born-moderated row we never admitted fabricates no deletion.
+
+    The pinned client stores moderation-at-arrival rows too: the item is
+    created already marked (Subscriber.hs applyModeration creates the row
+    marked when full delete is disabled and rewrites it to the moderated
+    content when enabled), and its history shape is indistinguishable
+    from a later moderation of a visible item. Only the created-admission
+    ledger proves prior visibility, so an unadmitted moderated row skips
+    and seals like the unattributable ones while the same shape for an
+    admitted item recovers.
+    """
+    ctx, _ = context
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [item(10)])
+    )
+    await first.start(ctx)
+    await first.stop()
+    ctx.admit_inbound.reset_mock()
+    rows = [
+        deleted_item(10, deleted_type="moderated", deleted_by="remote-member"),
+        deleted_item(30, deleted_type="moderated", deleted_by="remote-member"),
+    ]
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await second.start(ctx)
+    try:
+        # Item 10 was admitted at the baseline, so its moderation recovers;
+        # item 30 never was, because a born-moderated arrival admits no
+        # created event and must not gain a fabricated deletion.
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.deleted"
+        assert call.args[1] == "recovered"
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:10:deleted"
+        )
+        assert second.recovery_deletion_skips == 1
+        assert second.inbox.mutation_seen("group:1", 10, "deleted")
+        assert second.inbox.mutation_seen("group:1", 30, "deleted")
+    finally:
+        await second.stop()
+    # The skip seals: a further restart stays silent about both items.
+    ctx.admit_inbound.reset_mock()
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await third.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert third.recovery_deletion_skips == 0
+    finally:
+        await third.stop()
+
+
 async def test_moderation_by_the_local_member_stays_unattributable(config, context):
     """A moderation row naming this profile's own member is not recovered."""
     ctx, _ = context

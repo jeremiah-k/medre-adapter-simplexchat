@@ -229,8 +229,11 @@ class SimplexChatAdapter(AdapterContract):
                         skip_seals: list[tuple[int, str]] = []
                         for row in rows:
                             kind = codec.mutation_kind(row["meta"])
-                            if kind == "deleted" and not self._recoverable_moderation(
-                                row["meta"], info
+                            if (
+                                kind == "deleted"
+                                and not self._recoverable_moderation(
+                                    inbox, channel, row["meta"], info
+                                )
                             ):
                                 self._record_history_deletion_skip(
                                     inbox,
@@ -342,15 +345,26 @@ class SimplexChatAdapter(AdapterContract):
 
     @staticmethod
     def _recoverable_moderation(
-        meta: Mapping[str, Any], info: Mapping[str, Any]
+        inbox: InboxLedger,
+        channel: str,
+        meta: Mapping[str, Any],
+        info: Mapping[str, Any],
     ) -> bool:
-        """Whether a history moderation deletion names a remote deleter.
+        """Whether a history moderation deletion names a remote deleter of a
+        previously visible item.
 
         A ``moderated`` marker carries ``byGroupMember``; the deletion is
         recoverable only when that member is not this profile's own
-        membership — the one attributable case. Plain, blocked and
-        blockedByAdmin markers carry no actor, and missing either side
-        stays unattributable.
+        membership — the one attributable case. The marker alone is no
+        proof the item existed before moderation: the pinned client also
+        stores moderation-at-arrival rows, created already marked when
+        full delete is disabled and rewritten to the moderated content at
+        creation when it is enabled, and their history shape is
+        indistinguishable from a later moderation of a visible item. The
+        created-admission ledger is the prior-visibility evidence a
+        history row cannot carry, so the item must already be admitted.
+        Plain, blocked and blockedByAdmin markers carry no actor, and
+        missing either side stays unattributable.
         """
         marker = meta.get("itemDeleted")
         if not isinstance(marker, Mapping) or marker.get("type") != "moderated":
@@ -362,13 +376,16 @@ class SimplexChatAdapter(AdapterContract):
             return False
         deleter_id = deleter.get("memberId")
         local_id = membership.get("memberId")
-        return (
+        if not (
             isinstance(deleter_id, str)
             and bool(deleter_id)
             and isinstance(local_id, str)
             and bool(local_id)
             and deleter_id != local_id
-        )
+        ):
+            return False
+        item_id = meta.get("itemId")
+        return type(item_id) is int and inbox.contains(channel, item_id)
 
     def _record_history_deletion_skip(
         self,
