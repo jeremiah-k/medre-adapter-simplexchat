@@ -268,6 +268,40 @@ async def test_restart_recovers_edited_rows_without_created_backfill_or_repeat(
         await replayed.stop()
 
 
+async def test_failed_admission_keeps_the_resolved_edit_stable(config, context):
+    """An admission retry reuses the held resolution instead of advancing.
+
+    The live retry keeps the feed row, not the admitted event: the
+    resolved version and revision ride with the record until admission
+    and the ledger seal succeed, so the retry submits the same canonical
+    UUID even when the native store gained a newer version meanwhile.
+    """
+    ctx, _ = context
+    session = NativeSession(config, versions={30: [version(12, "v12 body")]})
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        ctx.admit_inbound.side_effect = RuntimeError("storage unavailable")
+        session.incoming(edited_item(30, text="feed text"))
+        await wait_until(lambda: adapter.admission_failures > 0)
+        first = ctx.admit_inbound.call_args.args[0]
+        assert first.payload == {"body": "v12 body"}
+        # The native store gains v15 before the retry: re-resolving would
+        # submit a different UUID and drop v12 on the floor.
+        session.versions[30].append(version(15, "v15 body"))
+        ctx.admit_inbound.side_effect = None
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        await wait_until(lambda: adapter.state == "healthy")
+        second = ctx.admit_inbound.call_args.args[0]
+        assert second.event_id == first.event_id
+        assert second.payload == {"body": "v12 body"}
+        assert adapter.inbox.mutation_seen("group:1", 30, "edited:v12")
+        assert not adapter.inbox.mutation_seen("group:1", 30, "edited:v15")
+        assert len([call for call in session.calls if call[0] == "item_versions"]) == 1
+    finally:
+        await adapter.stop()
+
+
 async def test_unverified_version_lookup_keeps_the_edit_retryable(config, context):
     """A failed or unverified item-info lookup never seals or drops the row."""
     ctx, _ = context

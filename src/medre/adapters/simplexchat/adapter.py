@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +93,22 @@ def validate_payload(
 
 class NativeItemVersionUnavailable(RuntimeError):
     """A SimpleX item version lookup did not verify; the edited row stays retryable."""
+
+
+@dataclass
+class _EditResolution:
+    """A resolved edit version kept with its pending live record.
+
+    The live retry holds the feed row, not the admitted event, so the
+    resolution rides with the record until admission and the ledger seal
+    succeed: a failed admission retries the same resolved version — and
+    the same canonical UUID — instead of re-resolving against a native
+    store that may have advanced past it. An unverified lookup resolves
+    nothing and is retried whole.
+    """
+
+    version_id: int | None = None
+    version: Mapping[str, Any] | None = None
 
 
 class SimplexChatAdapter(AdapterContract):
@@ -476,6 +492,7 @@ class SimplexChatAdapter(AdapterContract):
         provenance: IngressProvenance,
         *,
         checkpoint: bool = True,
+        edit: _EditResolution | None = None,
     ) -> int | None:
         codec = self.codec
         inbox = self.inbox
@@ -499,21 +516,32 @@ class SimplexChatAdapter(AdapterContract):
                 # read would strand live admission behind a row no version
                 # can fix. No read, no ledger write, no event.
                 return None
-            resolved = await self._latest_item_version(channel, item_id)
-            if resolved is None:
-                # Terminal absence is final: the native item is gone or its
-                # deleted/moderated row holds no version rows, so no retry
-                # can ever resolve this stale edit. Drop it with evidence
-                # instead of pinning the ingress loop on it forever.
-                self.absent_edit_drops += 1
-                self.ctx.logger.warning(
-                    "simplexchat dropped the edit of item %s in %s: the native"
-                    " item is terminally absent",
-                    item_id,
-                    channel,
-                )
-                return None
-            version_id, version = resolved
+            if edit is not None and edit.version_id is not None:
+                # This record's resolution is already committed to the
+                # attempt; re-resolving could advance it past the version
+                # whose admission failed and change the canonical UUID.
+                version_id, version = edit.version_id, edit.version
+            else:
+                resolved = await self._latest_item_version(channel, item_id)
+                if resolved is None:
+                    # Terminal absence is final: the native item is gone or its
+                    # deleted/moderated row holds no version rows, so no retry
+                    # can ever resolve this stale edit. Drop it with evidence
+                    # instead of pinning the ingress loop on it forever.
+                    self.absent_edit_drops += 1
+                    self.ctx.logger.warning(
+                        "simplexchat dropped the edit of item %s in %s: the native"
+                        " item is terminally absent",
+                        item_id,
+                        channel,
+                    )
+                    return None
+                version_id, version = resolved
+                # The resolution commits to the record only here, before the
+                # admission attempt: a failed admission retries this exact
+                # version, and only a sealed admission retires the holder.
+                if edit is not None:
+                    edit.version_id, edit.version = version_id, version
             revision = f"edited:v{version_id}"
         elif kind == "deleted":
             revision = "deleted"
@@ -598,23 +626,29 @@ class SimplexChatAdapter(AdapterContract):
         session = self.session
         if session is None:
             raise SessionError("SimpleX session is unavailable")
-        pending: list[Any] = []
+        pending: list[tuple[Any, _EditResolution]] = []
         while True:
             session.wake.clear()
             try:
                 if not pending:
-                    pending = await session.call("events")
-                    if not isinstance(pending, list):
+                    records = await session.call("events")
+                    if not isinstance(records, list):
                         raise AdapterPermanentError("Malformed SimpleX event batch")
+                    # Every record carries its own resolution holder, so a
+                    # retried record reuses its resolved edit while later
+                    # edits resolve as separate revisions.
+                    pending = [(record, _EditResolution()) for record in records]
                 while pending:
-                    record = pending[0]
+                    record, edit = pending[0]
                     if (
                         not isinstance(record, Mapping)
                         or not isinstance(record.get("chatInfo"), Mapping)
                         or not isinstance(record.get("chatItem"), Mapping)
                     ):
                         raise AdapterPermanentError("Malformed SimpleX event record")
-                    await self._ingest(record["chatInfo"], record["chatItem"], "live")
+                    await self._ingest(
+                        record["chatInfo"], record["chatItem"], "live", edit=edit
+                    )
                     pending.pop(0)
                 self._set_state("healthy", epoch=epoch)
             except (SessionError, AdapterPermanentError):
