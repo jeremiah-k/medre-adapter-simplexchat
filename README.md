@@ -81,45 +81,62 @@ Text is rendered with MEDRE's relay attribution. When the official client
 supplies a peer's profile, the peer-declared display name (then full name)
 leads the attribution prefix; the local word-pair alias and the scoped sender
 identity remain the fallbacks, and missing or non-printable names degrade
-without invention. The codec also captures the SDK's native facts in the
-versioned namespace: the shared stable member ID (an additional identifier
-alongside the scoped sender identity) and role for group members,
-per-item signature-verification verdicts, and mention/link flags. The explicit
-`public_facts` allowlist (`msg_verified`, `member_role`) crosses into another
-transport's relay context; the rest of the namespace stays out of the `off`,
-`minimal`, and `safe` metadata export modes, but an operator-selected explicit
-`full` metadata export embeds the whole namespace and can disclose the member
-ID. Replies use destination-bound native quotes when the retained parent is
-verified in the active profile and conversation. Missing, deleted or mismatched
-parents retain readable fallback. Threads remain fallback; attachments, edits,
-deletions, reactions, typing, and puppeting are not advertised. Received control items, sent echoes, blocked members, file
-captions, live partial messages, and private support chats are excluded.
+without invention.
+
+The codec also captures the SDK's native facts in the versioned namespace:
+the shared stable member ID (an additional identifier alongside the scoped
+sender identity) and role for group members, per-item signature-verification
+verdicts, and mention/link flags. The explicit `public_facts` allowlist
+(`msg_verified`, `member_role`) crosses into another transport's relay
+context; the rest of the namespace stays out of the `off`, `minimal`, and
+`safe` metadata export modes, but an operator-selected explicit `full`
+metadata export embeds the whole namespace and can disclose the member ID.
+
+Replies use destination-bound native quotes when the retained parent is
+verified in the active profile and conversation. Missing, deleted or
+mismatched parents retain readable fallback.
+
+Threads remain fallback; attachments, edits, deletions, reactions, typing,
+and puppeting are not advertised. Received control items, sent echoes,
+blocked members, file captions, live partial messages, and private support
+chats are excluded.
 
 The first successful scan establishes a baseline without replaying existing
 history. Restart recovery walks every retained history page using native
-pagination and a local ledger of processed IDs. Group history is timestamp
-ordered: late messages can have higher IDs and earlier positions. Recovery
-admits missing items in oldest-page-first order without assuming increasing
-IDs. Each baseline page commits its IDs in one transaction. Recovery must not
-stop at a fully retained page: older pages can still contain unseen, backdated
-messages. Startup cost and retained ID storage grow with native history; for
-large profiles, allow additional startup time and monitor profile growth.
+pagination and a local ledger of processed IDs.
 
-Live events use a native buffer bounded to 256 items and 1 MiB. Overflow stops the adapter;
-restart recovery reads retained messages from the native profile. Admission
-refusals retain the pending event for retry. Stable canonical IDs let core
-deduplicate an admission repeated across a crash. Native history deleted or expired
-before recovery cannot be reconstructed. Back up the profile, ownership sidecar,
-MEDRE state, and adapter ledgers together; do not reuse these ledgers for a reset
-native profile.
+Group history is timestamp ordered: late messages can have higher IDs and
+earlier positions. Recovery admits missing items in oldest-page-first order
+without assuming increasing IDs.
 
-Outbound acceptance confirms only the native **local queue**, not remote delivery.
-An exact confirmed attempt can return its stored native reference without sending
-again. A conflicting attempt, uncertain native outcome, or different attempt for
-the same outbox requires inspection of the native profile; the adapter refuses a
+Each baseline page commits its IDs in one transaction. Recovery must not stop
+at a fully retained page: older pages can still contain unseen, backdated
+messages.
+
+Startup cost and retained ID storage grow with native history; for large
+profiles, allow additional startup time and monitor profile growth.
+
+Live events use a native buffer bounded to 256 items and 1 MiB. Overflow
+stops the adapter; restart recovery reads retained messages from the native
+profile.
+
+Admission refusals retain the pending event for retry. Stable canonical IDs
+let core deduplicate an admission repeated across a crash.
+
+Native history deleted or expired before recovery cannot be reconstructed.
+Back up the profile, ownership sidecar, MEDRE state, and adapter ledgers
+together; do not reuse these ledgers for a reset native profile.
+
+Outbound acceptance confirms only the native **local queue**, not remote
+delivery. An exact confirmed attempt can return its stored native reference
+without sending again.
+
+A conflicting attempt, uncertain native outcome, or different attempt for the
+same outbox requires inspection of the native profile; the adapter refuses a
 blind resubmission. If the session rejects a send _before any command is
 written_, the unsent reservation is released and core can retry. A native
 rejection after submission is not proof of no handoff and remains uncertain.
+
 Health describes the local native session, not peer reachability.
 
 ## Development

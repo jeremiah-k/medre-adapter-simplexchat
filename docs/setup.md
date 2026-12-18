@@ -88,10 +88,12 @@ operator-controlled output directory on a filesystem that enforces them. The
 command writes a fresh `0600` file and atomically replaces the destination
 entry, including a symlink entry without following its target; it does not
 modify an existing inode, even one with other hard links or open readers.
+
 Link material is never printed. If export fails after native creation,
 correct `--out` and repeat the same command against the same profile and
 group; the existing link is retained. An interrupted process may leave an
 owner-only temporary file in the output directory; treat it as private too.
+
 Peers complete the connection while `connect --adapter sx` keeps native
 networking active, and group-link joins may complete without a separate
 approval step.

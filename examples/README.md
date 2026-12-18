@@ -4,12 +4,13 @@ Copy-and-edit templates for private MEDRE bridge files. Every file is a
 complete multi-adapter configuration in the shape `medre run` accepts:
 replace the placeholder hosts, rooms, channels, and conversation IDs with
 your own values, then validate the private copy with `medre config check`
-and `medre routes plan` before starting the bridge. No file carries secrets
-or credentials: supply tokens, keys, and seeds through environment overrides
-or the provisioning commands in the [SimpleX Chat setup
-guide](../docs/setup.md), which walks the stages that produce real profile,
-group, and contact IDs. The adapter [README](../README.md) covers
-installation and the provisioning journey.
+and `medre routes plan` before starting the bridge.
+
+No file carries secrets or credentials: supply tokens, keys, and seeds
+through environment overrides or the provisioning commands in the
+[SimpleX Chat setup guide](../docs/setup.md), which walks the stages that
+produce real profile, group, and contact IDs. The adapter
+[README](../README.md) covers installation and the provisioning journey.
 
 The values are illustrative placeholders — placeholder hosts, sample
 channel addresses, sample group and contact IDs — not live endpoints.
