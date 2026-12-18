@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import (
+    UPDATED_AT,
     NativeSession,
     attempt,
     deleted_item,
@@ -298,6 +299,46 @@ async def test_failed_admission_keeps_the_resolved_edit_stable(config, context):
         assert adapter.inbox.mutation_seen("group:1", 30, "edited:v12")
         assert not adapter.inbox.mutation_seen("group:1", 30, "edited:v15")
         assert len([call for call in session.calls if call[0] == "item_versions"]) == 1
+    finally:
+        await adapter.stop()
+
+
+async def test_malformed_version_rows_stay_retryable_and_unsealed(config, context):
+    """A row the codec would reject must not resolve, seal or consume.
+
+    A version row with a usable id but without the fields decode needs —
+    a parseable ``itemVersionTs`` or a ``msgContent`` body — used to
+    resolve, produce no event and still seal its revision, suppressing a
+    later complete lookup of the same version. A well-formed non-text
+    version keeps consuming the edit without an event, under its
+    resolved revision.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        # A valid id with valid text but no usable timestamp is malformed.
+        session.versions[7] = [version(41, "body", itemVersionTs=None)]
+        session.incoming(edited_item(7))
+        await wait_until(lambda: adapter.state == "degraded")
+        assert ctx.admit_inbound.await_count == 1
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v41")
+        # A missing msgContent body is malformed the same way.
+        session.versions[7] = [{"chatItemVersionId": 42, "itemVersionTs": UPDATED_AT}]
+        await wait_until(lambda: adapter.admission_failures >= 2)
+        assert ctx.admit_inbound.await_count == 1
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v42")
+        # A well-formed non-text version still consumes the edit without
+        # an event, under its resolved revision.
+        session.versions[7] = [
+            version(43, msgContent={"type": "file", "name": "notes.pdf"})
+        ]
+        await wait_until(lambda: adapter.state == "healthy")
+        assert ctx.admit_inbound.await_count == 1
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v43")
     finally:
         await adapter.stop()
 

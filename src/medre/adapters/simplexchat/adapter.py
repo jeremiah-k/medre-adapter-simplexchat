@@ -23,7 +23,7 @@ from medre.core.ingress import IngressProvenance
 from medre.core.rendering.renderer import RenderingResult
 from medre.core.supervision.diagnostic_contract import COMMON_DIAGNOSTIC_KEYS
 
-from .codec import SimplexChatCodec, chat_channel
+from .codec import SimplexChatCodec, _event_timestamp, chat_channel
 from .config import SimplexChatConfig, plain_text
 from .session import SessionError, SessionUnavailable, SimplexChatSession
 from .startup_info import build_startup_info
@@ -578,7 +578,13 @@ class SimplexChatAdapter(AdapterContract):
         comes from the same row, so key and body must resolve from one
         snapshot: the worker's typed item-info read returns the verified
         rows and the max-id row's ``msgContent`` is the only edit body
-        source. A terminal-absent outcome returns None — the store reports
+        source, and the resolved row must carry the fields decode needs —
+        a ``msgContent`` body and a parseable ``itemVersionTs`` — or the
+        lookup refuses it: resolving a row the codec would reject would
+        seal its revision without an event and suppress a later complete
+        lookup. A well-formed non-text version is not malformed: it
+        resolves and the caller consumes it without an event. A
+        terminal-absent outcome returns None — the store reports
         the item missing or its deleted/moderated row holds no version rows
         — and the caller drops the edit with evidence. Every unverified
         outcome (failed read, identity mismatch, malformed rows) raises and
@@ -619,7 +625,14 @@ class SimplexChatAdapter(AdapterContract):
                 )
             if latest is None or version_id > latest[0]:
                 latest = (version_id, row)
-        return latest
+        version_id, row = latest
+        if not isinstance(row.get("msgContent"), Mapping) or (
+            _event_timestamp(row.get("itemVersionTs")) is None
+        ):
+            raise NativeItemVersionUnavailable(
+                "SimpleX item version rows lack usable version bodies"
+            )
+        return version_id, row
 
     async def _run(self) -> None:
         epoch = self._health_epoch
