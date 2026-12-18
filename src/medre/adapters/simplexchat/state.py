@@ -289,6 +289,7 @@ class InboxLedger:
                     "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
                     ((self.profile, channel, item) for item, _ in revisions),
                 )
+
     def initialized(self, channel: str) -> bool:
         return (
             self.db.execute(

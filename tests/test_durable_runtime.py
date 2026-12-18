@@ -504,6 +504,8 @@ async def test_ineligible_history_edits_skip_baseline_lookups(config, context):
         assert adapter.inbox.contains("group:1", 10)
     finally:
         await adapter.stop()
+
+
 async def test_edit_body_comes_from_the_max_version_row_not_the_feed_row(
     config, context
 ):

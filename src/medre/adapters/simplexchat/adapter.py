@@ -229,11 +229,8 @@ class SimplexChatAdapter(AdapterContract):
                         skip_seals: list[tuple[int, str]] = []
                         for row in rows:
                             kind = codec.mutation_kind(row["meta"])
-                            if (
-                                kind == "deleted"
-                                and not self._recoverable_moderation(
-                                    inbox, channel, row["meta"], info
-                                )
+                            if kind == "deleted" and not self._recoverable_moderation(
+                                inbox, channel, row["meta"], info
                             ):
                                 self._record_history_deletion_skip(
                                     inbox,
@@ -284,7 +281,9 @@ class SimplexChatAdapter(AdapterContract):
                                 if revision is not None:
                                     sealed.append((item_id, revision))
                         inbox.admitted_many(channel, admitted_ids)
-                        inbox.mutation_admitted_many(channel, sealed, consume_item=False)
+                        inbox.mutation_admitted_many(
+                            channel, sealed, consume_item=False
+                        )
                     if len(rows) < 64:
                         break
                     before = rows[0]["meta"]["itemId"]
