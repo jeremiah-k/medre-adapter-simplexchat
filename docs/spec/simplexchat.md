@@ -32,9 +32,9 @@ public projection described by the native namespace schema.
 Remote chat-item mutations decode into canonical mutation events beside created
 history. A `chatItemUpdated` row whose `CIMeta.itemEdited` is set decodes as
 `message.edited` carrying the updated text and the version row's
-`itemVersionTs` timestamp, and a remote `chatItemsDeleted` row (`byUser=False`,
-content `rcvMsgContent` or `rcvModerated`, `itemDeleted` type `deleted` or
-`moderated`) decodes as `message.deleted` carrying the deletion's `deletedTs`
+`itemVersionTs` timestamp, and a live remote `chatItemsDeleted` row
+(`byUser=False`, content `rcvMsgContent` or `rcvModerated`, `itemDeleted` type
+`deleted`) decodes as `message.deleted` carrying the deletion's `deletedTs`
 (or `CIMeta.updatedAt` when absent); each carries exactly one scoped
 `edit`/`delete` relation referencing the original item's native reference, with
 no fabricated target binding and no reply relation from the mutation row. Local
@@ -43,10 +43,13 @@ deletions (`byUser=True`), `blocked` and `blockedByAdmin` rows, ID-only
 canonical stream. Moderation-at-creation rows (`newChatItems` carrying
 `rcvModerated` content and an `itemDeleted` `moderated` marker) stay outside
 the canonical stream through transport enforcement: the feed forwards received
-`newChatItems` rows only with `rcvMsgContent`, and because a moderation
-rewrite's post-state row is shape-identical to a moderated creation, the
-row-level decode cannot distinguish them — the transport carries the
-distinction. Mutation rows reuse the created item's native ID, so processed
+`newChatItems` rows only with `rcvMsgContent`, and a moderation marked before
+or at arrival rides `chatItemsDeleted` with a post-state row shape-identical
+to a moderation of a long-standing item, so moderated post-states stay out of
+the live deletion path by their marker too — the row-level decode cannot
+distinguish prior visibility, and moderation deletions of previously admitted
+items recover through restart history instead. Mutation rows reuse the
+created item's native ID, so processed
 mutations are retained in a revision-keyed mutation ledger — one final revision
 for deletions, and `edited:v{version_id}` for edits, keyed on the item's latest
 native `chat_item_versions` id because the client bumps `chat_items.updated_at`
@@ -110,8 +113,10 @@ the client also stores moderation-at-arrival rows whose history shape is
 indistinguishable from a later moderation of a visible item, and the ledger
 is the prior-visibility evidence a history row cannot carry — everything
 else skips and seals, and `blocked`/`blockedByAdmin` rows stay excluded. The
-live `chatItemsDeleted` (`byUser=False`) path is unchanged and still admits
-`message.deleted`. Group history order MUST NOT be treated as increasing native
+live `chatItemsDeleted` (`byUser=False`) path admits plain `deleted`
+post-states; moderated post-states stay out of live ingress, and moderation
+deletions of previously admitted items recover through restart history. Group
+history order MUST NOT be treated as increasing native
 item-ID order. Core admission precedes processed-ID persistence; failure leaves
 the item retryable with the same canonical UUID. Recovered ID writes are batched
 per page. Both native state and the processed-ID ledger are required for recovery.

@@ -170,6 +170,26 @@ async def chat_item_versions(
     return {"outcome": "verified", "versions": versions}
 
 
+def _moderated_post_state(marked: dict[str, Any]) -> bool:
+    """Whether one deletion post-state row carries the moderated marker.
+
+    Moderation-at-arrival rides the same event: the pinned client creates
+    the item already marked when full delete is disabled (Subscriber.hs
+    applyModeration marks the freshly created row and emits the same
+    ``chatItemsDeleted`` with ``byUser=False``) and rewrites it to the
+    moderated content at creation when enabled, and a marked post-state
+    row alone cannot prove the item was visible before. The worker
+    therefore excludes moderated post-states from live deletion ingress;
+    moderation deletions of previously admitted items recover through
+    restart history instead, where the admission ledger proves prior
+    visibility.
+    """
+    item = marked.get("chatItem")
+    meta = item.get("meta") if isinstance(item, dict) else None
+    marker = meta.get("itemDeleted") if isinstance(meta, dict) else None
+    return isinstance(marker, dict) and marker.get("type") == "moderated"
+
+
 class NativeEvents:
     """Bound both native event count and serialized IPC memory."""
 
@@ -198,15 +218,20 @@ class NativeEvents:
                 return False
             # Forward each deletion's post-state row: deletedChatItem holds
             # the pre-deletion item (original content, no marker), while
-            # toChatItem is the item marked deleted in CIMeta. byUser=False
-            # hard-deletes (full-delete contacts) remove the row entirely
-            # and have no post-state, so with no marked item left to decode
-            # those entries are dropped deliberately.
+            # toChatItem is the item marked deleted in CIMeta. Moderated
+            # post-states stay out: the same event shape also carries
+            # moderation-at-arrival rows with no prior-visibility evidence, so
+            # their live admission would fabricate deletions of messages
+            # core never saw. byUser=False hard-deletes (full-delete
+            # contacts) remove the row entirely and have no post-state, so
+            # with no marked item left to decode those entries are dropped
+            # deliberately.
             rows, deletions = (
                 [
                     marked
                     for deletion in event["chatItemDeletions"]
                     if (marked := deletion.get("toChatItem")) is not None
+                    and not _moderated_post_state(marked)
                 ],
                 True,
             )

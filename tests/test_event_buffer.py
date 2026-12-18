@@ -118,13 +118,22 @@ def test_buffer_skips_local_deletions_and_unedited_updates():
     assert not buffer.feed({"type": "chatItemsDeleted", "user": {"userId": 1}})
 
 
-def test_buffer_feeds_moderation_rewritten_post_state():
+def test_buffer_excludes_moderation_rewritten_post_states():
     # Full-delete moderation rewrites the post-state content to rcvModerated
-    # (the pinned SDK's CIContent_rcvModerated), not rcvDeleted.
+    # (the pinned SDK's updateGroupChatItemModerated) and marks it moderated.
+    # The same event shape also carries moderation-at-arrival rows, so
+    # moderated post-states stay out of live deletion ingress entirely;
+    # moderation deletions of previously admitted items recover through
+    # restart history instead, where the admission ledger proves prior
+    # visibility. Plain remote deletions keep flowing.
     buffer = NativeEvents(1, ["group:1"])
-    assert buffer.feed(deleted_event(31, content={"type": "rcvModerated"}))
+    assert not buffer.feed(
+        deleted_event(31, deleted_type="moderated", content={"type": "rcvModerated"})
+    )
+    assert buffer.size == 0
+    assert not buffer.take()
+    assert buffer.feed(deleted_event(32))
     (row,) = buffer.take()
-    assert row["chatItem"]["content"]["type"] == "rcvModerated"
     assert row["chatItem"]["meta"]["itemDeleted"]["type"] == "deleted"
 
 
@@ -183,27 +192,25 @@ def test_remote_deletion_payload_flows_from_worker_feed_to_canonical_decode(conf
     assert row["chatItem"]["meta"]["itemDeleted"]["type"] == "deleted"
 
 
-def test_moderation_at_creation_stays_outside_the_canonical_stream(config):
+def test_moderation_at_creation_stays_outside_the_canonical_stream():
     # The pinned SDK delivers moderation-at-creation as a newChatItems row
-    # with rcvModerated content and an itemDeleted {moderated} marker, while
-    # remote moderation deletions ride chatItemsDeleted with the post-state
-    # row. The row shapes are identical (CIContent_rcvModerated plus the
-    # moderated CIDeleted marker), so the canonical exclusion is
-    # transport-enforced: the feed forwards received newChatItems rows only
-    # with rcvMsgContent, so a moderated creation is never forwarded, while
-    # the forwarded moderation post-state decodes to message.deleted.
+    # with rcvModerated content and an itemDeleted {moderated} marker, and
+    # marks an arriving message moderated without full delete in the same
+    # turn (Subscriber.hs applyModeration creates the row, marks it, and
+    # emits chatItemsDeleted byUser=False whose post-state row is
+    # indistinguishable from a moderation of a long-standing item). The
+    # canonical exclusion is transport-enforced twice: the feed forwards
+    # received newChatItems rows only with rcvMsgContent, and moderated
+    # post-states stay out of the deletion path by their marker.
     buffer = NativeEvents(1, ["group:1"])
     moderated_creation = event(content={"type": "rcvModerated"})
     moderated_creation["chatItems"][0]["chatItem"]["meta"]["itemDeleted"] = {
         "type": "moderated"
     }
     assert not buffer.feed(moderated_creation)
-    assert buffer.feed(deleted_event(31, deleted_type="moderated"))
-    (row,) = buffer.take()
-    codec = SimplexChatCodec(config, "profile")
-    decoded = codec.decode(row["chatInfo"], row["chatItem"])
-    assert decoded.event_kind == "message.deleted"
-    assert row["chatItem"]["meta"]["itemDeleted"]["type"] == "moderated"
+    assert not buffer.feed(deleted_event(31, deleted_type="moderated"))
+    assert buffer.size == 0
+    assert not buffer.take()
 
 
 async def test_item_versions_lookup_verifies_identity():
