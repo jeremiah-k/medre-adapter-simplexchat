@@ -107,6 +107,52 @@ class SimplexChatCodec:
             return "edited"
         return None
 
+    def edit_eligible(self, info: Mapping[str, Any], item: Mapping[str, Any]) -> bool:
+        """Version-independent edited-row gates, kept in step with decode.
+
+        An edited row whose identity, direction or visibility fails these
+        gates can never decode as ``message.edited``. Callers must apply
+        them before the item-version lookup: the lookup is a native round
+        trip whose unverified outcome would otherwise strand live
+        admission behind a row that no version row can fix. Decode
+        consults the same gates so the two cannot disagree.
+        """
+        if not isinstance(info, Mapping) or not isinstance(item, Mapping):
+            return False
+        if chat_channel(info) not in self.config.chats:
+            return False
+        content, meta, direction = (
+            _mapping(item.get("content")),
+            _mapping(item.get("meta")),
+            _mapping(item.get("chatDir")),
+        )
+        item_id = meta.get("itemId")
+        if type(item_id) is not int or not 1 <= item_id <= 2**63 - 1:
+            return False
+        if self.mutation_kind(meta) != "edited":
+            return False
+        if (
+            content.get("type") != "rcvMsgContent"
+            or meta.get("itemLive") is True
+            or item.get("file") is not None
+        ):
+            return False
+        if info.get("type") == "group":
+            scope = _mapping(info.get("groupChatScope"))
+            if scope and scope.get("type") != "main":
+                return False
+            member = _mapping(direction.get("groupMember"))
+            sender_id = member.get("groupMemberId")
+            return (
+                direction.get("type") == "groupRcv"
+                and type(sender_id) is int
+                and sender_id > 0
+                and member.get("blockedByAdmin") is False
+                and _mapping(member.get("memberSettings")).get("showMessages")
+                is not False
+            )
+        return direction.get("type") == "directRcv"
+
     def quote_item_id(self, channel: str, native_ref: str) -> int | None:
         """Parse one current-profile, current-user, current-chat native reference.
 
@@ -179,12 +225,7 @@ class SimplexChatCodec:
             # resolved version row's msgContent, so a stale row text can
             # never decode under a fresher version and a non-text version
             # never decodes as message.edited.
-            if (
-                content.get("type") != "rcvMsgContent"
-                or meta.get("itemLive") is True
-                or item.get("file") is not None
-                or not isinstance(version, Mapping)
-            ):
+            if not self.edit_eligible(info, item) or not isinstance(version, Mapping):
                 return None
             version_content = _mapping(version.get("msgContent"))
             version_id = version.get("chatItemVersionId")

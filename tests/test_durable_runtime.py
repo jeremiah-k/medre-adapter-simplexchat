@@ -327,6 +327,44 @@ async def test_absent_item_drops_the_pending_edit_and_admits_the_next_event(
         await adapter.stop()
 
 
+async def test_ineligible_edit_rows_never_read_versions(config, context):
+    """Direction-gated edits drop before the native version lookup.
+
+    The pinned subscriber can emit a text update for an ineligible row
+    (a channel-as-sender item reads as groupSnd to the codec): the row
+    must be rejected without the lookup, whose unverified outcome would
+    otherwise strand live admission behind a row no version can fix.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(edited_item(30, chatDir={"type": "groupSnd"}))
+        await wait_until(lambda: adapter.state == "healthy" and not session.events)
+        assert not ctx.admit_inbound.called
+        assert not any(op == "item_versions" for op, _ in session.calls)
+        assert not adapter.inbox.mutation_seen("group:1", 30, "edited:v30")
+    finally:
+        await adapter.stop()
+
+
+async def test_ineligible_history_edits_skip_baseline_lookups(config, context):
+    """The first-use baseline gates edit rows before their version reads."""
+    ctx, _ = context
+    session = NativeSession(
+        config, [item(10), edited_item(11, chatDir={"type": "groupSnd"})]
+    )
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert not any(op == "item_versions" for op, _ in session.calls)
+        assert not adapter.inbox.mutation_seen("group:1", 11, "edited:v11")
+        assert adapter.inbox.initialized("group:1")
+        assert adapter.inbox.contains("group:1", 10)
+    finally:
+        await adapter.stop()
 async def test_edit_body_comes_from_the_max_version_row_not_the_feed_row(
     config, context
 ):

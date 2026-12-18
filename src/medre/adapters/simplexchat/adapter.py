@@ -240,6 +240,12 @@ class SimplexChatAdapter(AdapterContract):
                             item_id = meta["itemId"]
                             admitted_ids.append(item_id)
                             kind = codec.mutation_kind(meta)
+                            if kind == "edited" and not codec.edit_eligible(info, row):
+                                # Ineligible edit rows never trigger the
+                                # version read; they stay unsealed and the
+                                # next discovery rejects them again without
+                                # native round trips.
+                                continue
                             if kind == "deleted":
                                 sealed.append((item_id, "deleted"))
                             elif kind == "edited":
@@ -487,6 +493,12 @@ class SimplexChatAdapter(AdapterContract):
         kind = codec.mutation_kind(meta) if isinstance(meta, Mapping) else None
         version: Mapping[str, Any] | None = None
         if kind == "edited":
+            if not codec.edit_eligible(info, row):
+                # Ineligible rows can never decode as message.edited, so
+                # they must not reach the version lookup: an unverified
+                # read would strand live admission behind a row no version
+                # can fix. No read, no ledger write, no event.
+                return None
             resolved = await self._latest_item_version(channel, item_id)
             if resolved is None:
                 # Terminal absence is final: the native item is gone or its
