@@ -91,6 +91,10 @@ def validate_payload(
     )
 
 
+class NativeItemVersionUnavailable(RuntimeError):
+    """A SimpleX item version lookup did not verify; the edited row stays retryable."""
+
+
 class SimplexChatAdapter(AdapterContract):
     platform = "simplexchat"
     role = AdapterRole.HYBRID
@@ -122,6 +126,8 @@ class SimplexChatAdapter(AdapterContract):
         self._health_active = False
         self._reported_health: str | None = None
         self.admission_failures = 0
+        self.absent_edit_drops = 0
+        self.recovery_deletion_skips = 0
 
     async def start(self, ctx: AdapterContext) -> None:
         if self.session is not None:
@@ -166,6 +172,7 @@ class SimplexChatAdapter(AdapterContract):
             self.inbox = InboxLedger(
                 Path(self.config.state_dir) / "inbox.sqlite", self.codec.profile
             )
+            codec = self.codec
             inbox = self.inbox
             for channel in self.config.chats:
                 checkpoint = await load(self._stream(channel))
@@ -194,19 +201,58 @@ class SimplexChatAdapter(AdapterContract):
                         # Native history is chronological within a page, but
                         # pagination returns newest pages first. Preserve the
                         # cross-page order of recovered admissions.
-                        missed = [
-                            row
-                            for row in rows
-                            if not inbox.contains(channel, row["meta"]["itemId"])
-                        ]
+                        # Edited rows reuse the created item's ID, so the
+                        # retained-ID check alone cannot see the mutation;
+                        # their replay safety is the mutation ledger, so
+                        # every edit-shaped row re-enters the bounded replay
+                        # for that comparison. Deletion-shaped rows do not:
+                        # outside the live chatItemsDeleted stream their
+                        # actor is unknowable, so admitting them would
+                        # fabricate message.deleted for a local hide.
+                        missed = []
+                        for row in rows:
+                            kind = codec.mutation_kind(row["meta"])
+                            if kind == "deleted" and not self._recoverable_moderation(
+                                row["meta"], info
+                            ):
+                                self._skip_history_deletion(
+                                    inbox, channel, row["meta"]["itemId"]
+                                )
+                                continue
+                            if (
+                                not inbox.contains(channel, row["meta"]["itemId"])
+                                or kind is not None
+                            ):
+                                missed.append(row)
                         if missed:
                             missed_pages.append(before)
                     else:
                         # On first use the existing history is a baseline, not
-                        # an ingress replay. Batch its durable ID writes.
-                        inbox.admitted_many(
-                            channel, [row["meta"]["itemId"] for row in rows]
-                        )
+                        # an ingress replay. Batch its durable ID writes and
+                        # seal the mutation revisions the history already
+                        # carries: the baseline records only admitted IDs
+                        # otherwise, so the first restart would replay the
+                        # entire baseline mutation history as unseen.
+                        admitted_ids: list[int] = []
+                        sealed: list[tuple[int, str]] = []
+                        for row in rows:
+                            meta = row["meta"]
+                            item_id = meta["itemId"]
+                            admitted_ids.append(item_id)
+                            kind = codec.mutation_kind(meta)
+                            if kind == "deleted":
+                                sealed.append((item_id, "deleted"))
+                            elif kind == "edited":
+                                revision = await self._baseline_revision(
+                                    channel, item_id
+                                )
+                                if revision is not None:
+                                    sealed.append((item_id, revision))
+                        inbox.admitted_many(channel, admitted_ids)
+                        for item_id, revision in sealed:
+                            inbox.mutation_admitted(
+                                channel, item_id, revision, consume_item=False
+                            )
                     if len(rows) < 64:
                         break
                     before = rows[0]["meta"]["itemId"]
@@ -224,9 +270,21 @@ class SimplexChatAdapter(AdapterContract):
                     self._validate_conversation(page_info, channel)
                     admitted = []
                     for row in missed:
-                        item_id = await self._ingest(
-                            page_info, row, "recovered", checkpoint=False
-                        )
+                        try:
+                            item_id = await self._ingest(
+                                page_info, row, "recovered", checkpoint=False
+                            )
+                        except NativeItemVersionUnavailable:
+                            # An unverified lookup stays retryable, so the row
+                            # remains unsealed and the next restart's discovery
+                            # re-enters it. Startup must not abort on it.
+                            self.ctx.logger.warning(
+                                "simplexchat deferred the edit of item %s in %s:"
+                                " the version lookup did not verify",
+                                row["meta"]["itemId"],
+                                channel,
+                            )
+                            continue
                         if item_id is not None:
                             admitted.append(item_id)
                     inbox.admitted_many(channel, admitted)
@@ -243,6 +301,84 @@ class SimplexChatAdapter(AdapterContract):
             await self.stop()
             self._set_state("failed")
             raise
+
+    @staticmethod
+    def _recoverable_moderation(
+        meta: Mapping[str, Any], info: Mapping[str, Any]
+    ) -> bool:
+        """Whether a history moderation deletion names a remote deleter.
+
+        A ``moderated`` marker carries ``byGroupMember``; the deletion is
+        recoverable only when that member is not this profile's own
+        membership — the one attributable case. Plain, blocked and
+        blockedByAdmin markers carry no actor, and missing either side
+        stays unattributable.
+        """
+        marker = meta.get("itemDeleted")
+        if not isinstance(marker, Mapping) or marker.get("type") != "moderated":
+            return False
+        group = info.get("groupInfo")
+        membership = group.get("membership") if isinstance(group, Mapping) else None
+        deleter = marker.get("byGroupMember")
+        if not isinstance(deleter, Mapping) or not isinstance(membership, Mapping):
+            return False
+        deleter_id = deleter.get("memberId")
+        local_id = membership.get("memberId")
+        return (
+            isinstance(deleter_id, str)
+            and bool(deleter_id)
+            and isinstance(local_id, str)
+            and bool(local_id)
+            and deleter_id != local_id
+        )
+
+    def _skip_history_deletion(
+        self, inbox: InboxLedger, channel: str, item_id: int
+    ) -> None:
+        """Record one history deletion the recovery filter cannot attribute.
+
+        The skip is evidence-counted and sealed once; later restarts see the
+        recorded ``deleted`` revision and stay silent.
+        """
+        if inbox.mutation_seen(channel, item_id, "deleted"):
+            return
+        self.recovery_deletion_skips += 1
+        self.ctx.logger.warning(
+            "simplexchat recovery skipped the unattributable deletion of item"
+            " %s in %s",
+            item_id,
+            channel,
+        )
+        inbox.mutation_admitted(channel, item_id, "deleted", consume_item=False)
+
+    async def _baseline_revision(self, channel: str, item_id: int) -> str | None:
+        """Resolve one baseline edit row's revision without failing startup.
+
+        The baseline suppresses events, so it only seals what the typed
+        lookup resolves: an unverified lookup leaves the row unsealed for
+        restart discovery, and a terminally absent item has nothing left to
+        seal.
+        """
+        try:
+            resolved = await self._latest_item_version(channel, item_id)
+        except NativeItemVersionUnavailable:
+            self.ctx.logger.warning(
+                "simplexchat baseline left the edit of item %s in %s unsealed:"
+                " the version lookup did not verify",
+                item_id,
+                channel,
+            )
+            return None
+        if resolved is None:
+            self.absent_edit_drops += 1
+            self.ctx.logger.warning(
+                "simplexchat baseline left the edit of item %s in %s unsealed:"
+                " the native item is terminally absent",
+                item_id,
+                channel,
+            )
+            return None
+        return f"edited:v{resolved[0]}"
 
     def _stream(self, channel: str) -> str:
         return f"simplexchat:{self.config.user_id}:{channel}"
@@ -348,15 +484,102 @@ class SimplexChatAdapter(AdapterContract):
         item_id = meta.get("itemId") if isinstance(meta, Mapping) else None
         if type(item_id) is not int or item_id <= 0:
             raise AdapterPermanentError("Malformed SimpleX event item ID")
-        if inbox.contains(channel, item_id):
+        kind = codec.mutation_kind(meta) if isinstance(meta, Mapping) else None
+        version: Mapping[str, Any] | None = None
+        if kind == "edited":
+            resolved = await self._latest_item_version(channel, item_id)
+            if resolved is None:
+                # Terminal absence is final: the native item is gone or its
+                # deleted/moderated row holds no version rows, so no retry
+                # can ever resolve this stale edit. Drop it with evidence
+                # instead of pinning the ingress loop on it forever.
+                self.absent_edit_drops += 1
+                self.ctx.logger.warning(
+                    "simplexchat dropped the edit of item %s in %s: the native"
+                    " item is terminally absent",
+                    item_id,
+                    channel,
+                )
+                return None
+            version_id, version = resolved
+            revision = f"edited:v{version_id}"
+        elif kind == "deleted":
+            revision = "deleted"
+        else:
+            revision = None
+        if revision is not None:
+            # Edited and deleted rows reuse the created item's ID, so their
+            # replay safety is revision-scoped in the mutation ledger, and
+            # edit revisions key on the item's monotonic native version id:
+            # read bumps of chat_items.updated_at never manufacture one.
+            if inbox.mutation_seen(channel, item_id, revision):
+                return None
+        elif inbox.contains(channel, item_id):
             return None
-        if event := codec.decode(info, row):
+        if event := codec.decode(info, row, version=version):
             await ctx.admit_inbound(event, provenance)
         # If this write fails, core admission deduplicates the stable UUID
         # on retry. No admitted ID is recorded before successful admission.
-        if checkpoint:
+        # A mutation both seals its revision and consumes the item ID in one
+        # transaction: native IDs are monotonic per conversation, so no later
+        # row can reintroduce the original message.created for it.
+        if revision is not None:
+            inbox.mutation_admitted(channel, item_id, revision, consume_item=True)
+        elif checkpoint:
             inbox.admitted(channel, item_id)
         return item_id
+
+    async def _latest_item_version(
+        self, channel: str, item_id: int
+    ) -> tuple[int, Mapping[str, Any]] | None:
+        """Resolve the item's latest native ``chat_item_versions`` row.
+
+        Edit admission revisions key on this monotonic id and the edit body
+        comes from the same row, so key and body must resolve from one
+        snapshot: the worker's typed item-info read returns the verified
+        rows and the max-id row's ``msgContent`` is the only edit body
+        source. A terminal-absent outcome returns None — the store reports
+        the item missing or its deleted/moderated row holds no version rows
+        — and the caller drops the edit with evidence. Every unverified
+        outcome (failed read, identity mismatch, malformed rows) raises and
+        leaves the edited row retryable — never a stamp fallback, never a
+        silent drop.
+        """
+        kind, number = self.config.destination(channel)
+        session = self.session
+        if session is None:
+            raise SessionError("SimpleX session is unavailable")
+        result = await session.call(
+            "item_versions", chat_type=kind, chat_id=number, item_id=item_id
+        )
+        if not isinstance(result, Mapping):
+            raise NativeItemVersionUnavailable(
+                "SimpleX item version lookup reply was malformed"
+            )
+        outcome = result.get("outcome")
+        if outcome == "absent":
+            return None
+        if outcome != "verified":
+            raise NativeItemVersionUnavailable(
+                "SimpleX item version lookup did not verify the item"
+            )
+        rows = result.get("versions")
+        if not isinstance(rows, list) or not rows:
+            raise NativeItemVersionUnavailable(
+                "SimpleX item version rows lack usable version ids"
+            )
+        latest: tuple[int, Mapping[str, Any]] | None = None
+        for row in rows:
+            version_id = (
+                row.get("chatItemVersionId") if isinstance(row, Mapping) else None
+            )
+            if type(version_id) is not int or not 1 <= version_id <= 2**63 - 1:
+                raise NativeItemVersionUnavailable(
+                    "SimpleX item version rows lack usable version ids"
+                )
+            if latest is None or version_id > latest[0]:
+                latest = (version_id, row)
+        return latest
 
     async def _run(self) -> None:
         epoch = self._health_epoch
@@ -602,4 +825,6 @@ class SimplexChatAdapter(AdapterContract):
             "peer_reachability": "not_inferred",
             "configured_conversations": len(self.config.chats),
             "admission_failures": self.admission_failures,
+            "absent_edit_drops": self.absent_edit_drops,
+            "recovery_deletion_skips": self.recovery_deletion_skips,
         }

@@ -29,6 +29,51 @@ items, files, controls, blocked or locally hidden group members, and partial liv
 messages MUST NOT enter the canonical stream. Metadata exports only the versioned
 public projection described by the native namespace schema.
 
+Remote chat-item mutations decode into canonical mutation events beside created
+history. A `chatItemUpdated` row whose `CIMeta.itemEdited` is set decodes as
+`message.edited` carrying the updated text and the version row's
+`itemVersionTs` timestamp, and a remote `chatItemsDeleted` row (`byUser=False`,
+content `rcvMsgContent` or `rcvModerated`, `itemDeleted` type `deleted` or
+`moderated`) decodes as `message.deleted` carrying the deletion's `deletedTs`
+(or `CIMeta.updatedAt` when absent); each carries exactly one scoped
+`edit`/`delete` relation referencing the original item's native reference, with
+no fabricated target binding and no reply relation from the mutation row. Local
+deletions (`byUser=True`), `blocked` and `blockedByAdmin` rows, ID-only
+`groupChatItemsDeleted` events, and delivery-status updates stay outside the
+canonical stream. Moderation-at-creation rows (`newChatItems` carrying
+`rcvModerated` content and an `itemDeleted` `moderated` marker) stay outside
+the canonical stream through transport enforcement: the feed forwards received
+`newChatItems` rows only with `rcvMsgContent`, and because a moderation
+rewrite's post-state row is shape-identical to a moderated creation, the
+row-level decode cannot distinguish them — the transport carries the
+distinction. Mutation rows reuse the created item's native ID, so processed
+mutations are retained in a revision-keyed mutation ledger — one final revision
+for deletions, and `edited:v{version_id}` for edits, keyed on the item's latest
+native `chat_item_versions` id because the client bumps `chat_items.updated_at`
+on reads and that stamp is unusable as an identity. The revision and the edit
+body resolve together from one snapshot: the worker's typed `/_get item info`
+read (active user, conversation, exact item) returns `verified` version rows,
+and the max-id row's `msgContent` is the edit body source — validated with the
+same plain-text and byte-budget rules as feed content, so a non-text version
+never decodes as `message.edited` — while the feed or history row supplies
+only identity, direction, sender metadata and policy gates; a stale row text
+can never key or decode under a fresher version. An `absent` outcome — the
+store's `chatItemNotFound` verdict, or a verified item that is now deleted or
+moderated with no version rows left — is terminal for ingress: the stale edit
+row is dropped with a warning and a diagnostic evidence counter instead of
+pinning the retry loop. An `unverified` outcome — failed read, identity
+mismatch, malformed version rows — leaves the edited row retryable, never a
+fallback to the `updatedAt` stamp; the same unverified raise during restart
+recovery defers the row without aborting startup. The revision seals in the
+same ledger transaction that consumes the item ID, keeping the
+created-admission ledger intact: the original `message.created` is never
+duplicated or backfilled, replays across restarts stay idempotent, and failed
+mutation admission remains retryable with the same canonical UUID. Restart
+discovery re-enters edit-shaped history rows so a new version id on an
+already-admitted item is recovered through the same comparison, and undecodable
+mutation rows (non-text edits, local-visibility deletion states) are consumed
+without fabricated events under their resolved revision.
+
 The codec captures the SDK-supplied facts that schema declares: peer-declared
 profile `displayName` and `fullName`, the shared protocol `memberId` and
 `memberRole` for group conversations, the item's `msgVerified` verdict, and the
@@ -49,16 +94,30 @@ native namespace under its `off`, `minimal`, and `safe` export modes. Explicit
 disclose `member_id` when this transport's events relay to another transport's
 metadata carrier.
 
-First use baselines retained history. Restart recovery walks every native page,
+First use baselines retained history and seals the mutation revisions the
+history already carries — the fixed `deleted` revision for deletion-shaped
+rows and the resolved `edited:v{N}` for edit-shaped rows, leaving any revision
+it cannot seal for later discovery — so the first restart does not replay the
+baseline's mutation history as unseen. Restart recovery walks every native page,
 retains page anchors rather than offline payload history, and re-reads missing
-pages oldest first. Group history order MUST NOT be treated as increasing native
+pages oldest first. Plain `deleted` history rows carry no actor — a local
+hide and a remote delete are indistinguishable — so restart recovery skips
+them with a recorded evidence counter instead of fabricating `message.deleted`;
+a `moderated` history deletion recovers only when its `byGroupMember.memberId`
+differs from the conversation's own `membership.memberId` (the one
+attributable case), and `blocked`/`blockedByAdmin` rows stay excluded. The
+live `chatItemsDeleted` (`byUser=False`) path is unchanged and still admits
+`message.deleted`. Group history order MUST NOT be treated as increasing native
 item-ID order. Core admission precedes processed-ID persistence; failure leaves
 the item retryable with the same canonical UUID. Recovered ID writes are batched
 per page. Both native state and the processed-ID ledger are required for recovery.
 
 Live buffering is bounded to 256 records and 1 MiB of serialized payload. Overflow
 MUST stop the native stream for recovery rather than overwrite evidence. Native
-history that expires or is deleted before recovery cannot be reconstructed.
+history that expires or is deleted before recovery cannot be reconstructed;
+offline remote deletions of admitted items are likewise unrecoverable from
+history, because without the live deletion event their rows are
+indistinguishable from local ones and are skipped.
 
 ## Outbound handoff
 
@@ -89,8 +148,11 @@ and keeps unknown native exception text private.
 
 Text, direct/group conversations, native store-and-forward, native replies and
 fallback threads are advertised. Attachments, edits, reactions, deletions, typing,
-read receipts, presence and puppeting are not advertised. The bridge does not
-extend a native platform's encryption guarantee across other transports.
+read receipts, presence and puppeting are not advertised. Source-side mutation
+decode changes no advertised destination capability: as a destination SimpleX
+keeps edits and deletions `unsupported`, and core's relation-target binding gate
+still suppresses unbound mutation deliveries. The bridge does not extend a
+native platform's encryption guarantee across other transports.
 
 Relay attribution prefers the peer-declared profile `displayName`, then
 `fullName`, then the local display name, then the scoped sender identity, in

@@ -18,7 +18,10 @@ NOW = datetime(2026, 10, 18, tzinfo=timezone.utc)
 def info():
     return {
         "type": "group",
-        "groupInfo": {"groupId": 1, "membership": {"memberStatus": "connected"}},
+        "groupInfo": {
+            "groupId": 1,
+            "membership": {"memberStatus": "connected", "memberId": "local-member"},
+        },
     }
 
 
@@ -38,6 +41,56 @@ def item(number=20, **updates):
             "msgContent": {"type": "text", "text": "Hello <SimpleX> & 世界"},
         },
         **updates,
+    }
+
+
+# Native CIMeta stamps every edit with an ISO-8601 `updatedAt` field
+# (verified in the pinned SDK wheel's generated types).
+UPDATED_AT = "2026-10-18T01:02:03Z"
+
+
+def edited_item(number=20, text="Edited body", updated_at=UPDATED_AT, **updates):
+    row = item(number)
+    row["meta"].update({"itemEdited": True, "updatedAt": updated_at})
+    row["content"] = {
+        "type": "rcvMsgContent",
+        "msgContent": {"type": "text", "text": text},
+    }
+    row.update(updates)
+    return row
+
+
+def deleted_item(number=20, deleted_type="deleted", deleted_by=None, **updates):
+    # Post-state row (ChatItemDeletion.toChatItem) as the pinned 7.1.3 SDK
+    # emits it: CIMeta gains itemDeleted and updatedAt, while the original
+    # received content is kept unless full-delete moderation rewrote it.
+    # A moderated marker names the moderating member (CIDeleted_moderated).
+    marker: dict[str, object] = {"type": deleted_type, "deletedTs": UPDATED_AT}
+    if deleted_by is not None:
+        marker["byGroupMember"] = {"memberId": deleted_by}
+    row = item(number)
+    row["meta"].update({"updatedAt": UPDATED_AT, "itemDeleted": marker})
+    row.update(updates)
+    return row
+
+
+def version(number=41, text="Edited body", **updates):
+    """One native chat_item_versions row as the pinned 7.1.3 SDK emits it."""
+    return {
+        "chatItemVersionId": number,
+        "msgContent": {"type": "text", "text": text},
+        "itemVersionTs": UPDATED_AT,
+        "createdAt": UPDATED_AT,
+        **updates,
+    }
+
+
+def baseline_version(row):
+    return {
+        "chatItemVersionId": row["meta"]["itemId"],
+        "msgContent": row["content"].get("msgContent"),
+        "itemVersionTs": row["meta"].get("updatedAt", NOW.isoformat()),
+        "createdAt": NOW.isoformat(),
     }
 
 
@@ -107,9 +160,19 @@ async def wait_until(predicate):
 
 
 class NativeSession:
-    def __init__(self, config, rows=None):
+    def __init__(self, config, rows=None, versions=None):
         self.config = config
         self.rows = rows if rows is not None else []
+        # chat_item_versions rows never ride item payloads; the fake stores
+        # the real wire shape. An item without native version rows exposes
+        # its synthesized baseline (the native client derives one version
+        # with id == itemId carrying the item's content for it); edits
+        # append higher autoincremented ids, so tests set them explicitly.
+        self.versions = {
+            row["meta"]["itemId"]: [baseline_version(row)] for row in self.rows
+        }
+        if versions:
+            self.versions.update(versions)
         self.lease = SimpleNamespace(namespace="profile-uuid")
         self.wake = asyncio.Event()
         self.events = []
@@ -150,6 +213,13 @@ class NativeSession:
             return result
         if op == "quote_target":
             return True
+        if op == "item_versions":
+            stored = self.versions.get(args["item_id"])
+            if stored is None:
+                return {"outcome": "unverified"}
+            if isinstance(stored, dict):
+                return stored
+            return {"outcome": "verified", "versions": deepcopy(stored)}
         if op == "send":
             self.sent.append(args)
             if self.fail_send:
@@ -170,6 +240,7 @@ class NativeSession:
         raise AssertionError(op)
 
     def incoming(self, row):
+        self.versions.setdefault(row["meta"]["itemId"], [baseline_version(row)])
         self.rows.append(row)
         self.events.append({"chatInfo": info(), "chatItem": row})
         self.wake.set()

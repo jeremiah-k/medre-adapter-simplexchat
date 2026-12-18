@@ -200,6 +200,13 @@ class InboxLedger:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS baselines (profile TEXT, channel TEXT, PRIMARY KEY(profile, channel))"
         )
+        # Mutations reuse the native item id, so they cannot share the
+        # created-admission key: the revision column keeps replayed edits and
+        # deletions idempotent without ever duplicating or backfilling the
+        # original message.created row.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS mutations (profile TEXT, channel TEXT, item INTEGER, revision TEXT, PRIMARY KEY(profile, channel, item, revision))"
+        )
         self.profile = profile
 
     def contains(self, channel: str, item: int) -> bool:
@@ -225,6 +232,35 @@ class InboxLedger:
                 "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
                 ((self.profile, channel, item) for item in items),
             )
+
+    def mutation_seen(self, channel: str, item: int, revision: str) -> bool:
+        return (
+            self.db.execute(
+                "SELECT 1 FROM mutations WHERE profile=? AND channel=? AND item=? AND revision=?",
+                (self.profile, channel, item, revision),
+            ).fetchone()
+            is not None
+        )
+
+    def mutation_admitted(
+        self, channel: str, item: int, revision: str, *, consume_item: bool
+    ) -> None:
+        """Seal one revision and consume the item ID in a single commit.
+
+        Splitting the writes lets a crash land the revision while leaving
+        the item unconsumed; the replay guard would then drop the mutation
+        event before core admission ever saw it.
+        """
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO mutations VALUES (?,?,?,?)",
+                (self.profile, channel, item, revision),
+            )
+            if consume_item:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
+                    (self.profile, channel, item),
+                )
 
     def initialized(self, channel: str) -> bool:
         return (
