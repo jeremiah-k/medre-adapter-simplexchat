@@ -35,11 +35,15 @@ def _event_timestamp(value: object) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return None
+        # The UTC normalization itself can leave the datetime range (for
+        # example year 1 with a positive offset), so it shares the guard:
+        # an out-of-range stamp is rejected, never raised into the live
+        # loop where it would strand the pending record.
+        return parsed.astimezone(timezone.utc)
     except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
 
 
 _MSG_VERIFIED_SIGNATURE: dict[str, bool | None] = {

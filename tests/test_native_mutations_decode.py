@@ -26,13 +26,29 @@ from conftest import deleted_item, edited_item, info, item, version
 from jsonschema import Draft202012Validator
 from medre.core.events.canonical import NativeRef
 
-from medre.adapters.simplexchat.codec import SimplexChatCodec
+from medre.adapters.simplexchat.codec import SimplexChatCodec, _event_timestamp
 
 ORIGINAL_REF = "profile:user:1:group:1:item:20"
 
 
 def codec(config):
     return SimplexChatCodec(config, "profile")
+
+
+def test_timestamp_conversion_overflow_stays_guarded():
+    """An aware timestamp whose UTC normalization under- or overflows the
+    datetime range is rejected, never raised into the live loop."""
+    assert _event_timestamp("0001-01-01T00:00:30+01:00") is None
+    assert _event_timestamp("9999-12-31T23:30:00-01:00") is None
+    # Valid offsets still normalize to UTC inside the guarded block.
+    assert _event_timestamp("0001-01-01T00:30:00+00:30") == datetime(
+        1, 1, 1, 0, 0, tzinfo=UTC
+    )
+    assert _event_timestamp("9999-12-31T23:30:00+00:30") == datetime(
+        9999, 12, 31, 23, 0, tzinfo=UTC
+    )
+    naive = _event_timestamp("2026-10-18T01:02:03")
+    assert naive is None
 
 
 def native_schema():
