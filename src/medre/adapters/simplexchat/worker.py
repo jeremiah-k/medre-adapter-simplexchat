@@ -96,9 +96,13 @@ async def chat_item_versions(
     rows. ``absent`` is terminal: the store reports the item missing
     (``ChatAPIError.store_error_type == "chatItemNotFound"``) or a verified
     exact item is now deleted or moderated with no version rows left.
-    ``unverified`` covers a failed read and every identity or shape
-    mismatch, so the caller can keep the triggering row retryable instead
-    of trusting a volatile ``updatedAt`` stamp.
+    ``unverified`` covers a failed read, every identity or shape
+    mismatch, and a malformed ``itemVersions`` field — the pinned contract
+    serializes the field as a list for every verified item (the native
+    client synthesizes one row when the store holds none), so an omitted
+    or non-list value is a malformed reply, never authoritative history —
+    so the caller can keep the triggering row retryable instead of
+    trusting a volatile ``updatedAt`` stamp.
     """
     from .codec import chat_channel
 
@@ -151,7 +155,12 @@ async def chat_item_versions(
     ):
         return {"outcome": "unverified"}
     versions = record_info.get("itemVersions")
-    if not isinstance(versions, list) or not versions:
+    if not isinstance(versions, list):
+        # An omitted or non-list field is a malformed reply: treating it
+        # as absence would drop the pending edit on broken data instead
+        # of keeping it retryable.
+        return {"outcome": "unverified"}
+    if not versions:
         # A verified exact item whose row is deleted or moderated holds no
         # version rows: its history is terminal, never pending.
         marker = meta.get("itemDeleted")

@@ -273,6 +273,20 @@ async def test_item_versions_lookup_verifies_identity():
     assert await chat_item_versions(
         FakeApi(moderated), user_id=1, chat_type="group", chat_id=1, item_id=20
     ) == {"outcome": "absent"}
+    # A malformed ``itemVersions`` field stays unverified even on a
+    # deleted or moderated row: only a valid empty list is authoritative
+    # absence, and the pinned contract serializes the field as a list for
+    # every verified item (the native client synthesizes one row when the
+    # store holds none).
+    omitted = item_info()
+    del omitted["chatItemInfo"]["itemVersions"]
+    omitted["chatItem"]["chatItem"]["meta"]["itemDeleted"] = {"type": "deleted"}
+    rewritten = item_info(versions={})
+    rewritten["chatItem"]["chatItem"]["meta"]["itemDeleted"] = {"type": "moderated"}
+    for broken in (FakeApi(omitted), FakeApi(rewritten)):
+        assert await chat_item_versions(
+            broken, user_id=1, chat_type="group", chat_id=1, item_id=20
+        ) == {"outcome": "unverified"}
     direct = FakeApi(item_info(chat=4))
     direct.response["chatItem"]["chatInfo"] = {
         "type": "direct",
