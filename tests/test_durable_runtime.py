@@ -304,17 +304,16 @@ async def test_recovery_ledger_writes_batch_by_history_page(
         session_factory=lambda _: NativeSession(config, [item(10), edited_item(20)]),
     )
     await baseline.start(ctx)
-    baseline_inbox = baseline.inbox
+    sealed_at_baseline = baseline.inbox.mutation_seen("group:1", 20, "edited:v20")
     await baseline.stop()
     assert commits() == ["many:1:False"]
     assert not [call for call in calls if call.startswith("single")]
-    assert baseline_inbox.mutation_seen("group:1", 20, "edited:v20")
+    assert sealed_at_baseline
     calls.clear()
 
     # Restart: discovery seals the unattributable deletion and the replay
     # seals the admitted edit, each batched once per page.
     rows = [
-        item(10),
         edited_item(10, text="newer"),
         deleted_item(40),
     ]
