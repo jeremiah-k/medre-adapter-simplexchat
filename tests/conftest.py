@@ -181,6 +181,11 @@ class NativeSession:
         self.closed = False
         self.sent = []
         self.fail_send = False
+        # A hard-deleted history row: the store stops returning it, and a
+        # `before` pagination anchor naming it fails with the store's
+        # chatItemNotFound. The count is the number of successful anchor
+        # reads served before the deletion lands between two reads.
+        self.anchor_deletions = {}
 
     async def start(self, **kwargs):
         pass
@@ -197,16 +202,37 @@ class NativeSession:
             assert (
                 not self.started
             ), "History recovery must finish before reception starts"
-            rows = self.rows
             before = args.get("before")
-            if before:
-                rows = rows[
-                    : next(
-                        i
-                        for i, row in enumerate(rows)
-                        if row["meta"]["itemId"] == before
-                    )
-                ]
+            if not before:
+                return {
+                    "chatInfo": info(),
+                    "chatItems": deepcopy(self.rows[-args["count"] :]),
+                }
+            remaining = self.anchor_deletions.get(before)
+            if remaining is not None:
+                if remaining > 0:
+                    self.anchor_deletions[before] = remaining - 1
+                else:
+                    # The counted anchor reads are served: the anchor row's
+                    # hard deletion lands between the last one and this read.
+                    self.rows = [
+                        row for row in self.rows if row["meta"]["itemId"] != before
+                    ]
+            if not any(row["meta"]["itemId"] == before for row in self.rows):
+                # The store fails a `before` anchor whose row no longer
+                # exists and the typed outcome carries the newest page.
+                return {
+                    "anchor": "missing",
+                    "chatInfo": info(),
+                    "chatItems": deepcopy(self.rows[-args["count"] :]),
+                }
+            rows = self.rows[
+                : next(
+                    i
+                    for i, row in enumerate(self.rows)
+                    if row["meta"]["itemId"] == before
+                )
+            ]
             return {"chatInfo": info(), "chatItems": deepcopy(rows[-args["count"] :])}
         if op == "events":
             result, self.events = self.events, []

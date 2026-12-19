@@ -170,6 +170,54 @@ async def chat_item_versions(
     return {"outcome": "verified", "versions": versions}
 
 
+async def chat_history_page(
+    api: Any, *, chat_type: str, chat_id: int, before: int | None, count: int
+) -> dict[str, Any]:
+    """Read one chat history page under a typed missing-anchor outcome.
+
+    Pagination anchors name a retained row: the store resolves the
+    ``before`` item before slicing the page below it, so a hard-deleted
+    anchor row fails the read with ``ChatAPIError.store_error_type ==
+    "chatItemNotFound"``. The typed ``anchor_missing`` outcome carries
+    the newest page with it, so the caller can re-derive its walk instead
+    of aborting; every other read failure and a malformed page response
+    stay errors the session reports.
+    """
+    if chat_type not in {"group", "direct"} or any(
+        type(value) is not int or not 1 <= value <= 2**63 - 1
+        for value in (chat_id, count)
+    ):
+        raise ValueError("Invalid native history scope")
+    if before is not None and (type(before) is not int or not 1 <= before <= 2**63 - 1):
+        raise ValueError("Invalid native history anchor")
+    if before is None:
+        return await api.api_get_chat(chat_type, chat_id, count)
+    address = ("#" if chat_type == "group" else "@") + str(chat_id)
+    try:
+        response = await api.send_chat_cmd(
+            f"/_get chat {address} before={before} count={count}"
+        )
+    except Exception as exc:
+        # The store's typed absence verdict rides ChatAPIError; the import
+        # stays behind the availability probe so the fake boundary and
+        # offline diagnostics need no native library.
+        from .compat import HAS_SIMPLEXCHAT
+
+        if HAS_SIMPLEXCHAT:
+            from simplex_chat.core import ChatAPIError
+
+            if (
+                isinstance(exc, ChatAPIError)
+                and exc.store_error_type == "chatItemNotFound"
+            ):
+                newest = await api.api_get_chat(chat_type, chat_id, count)
+                return {"anchor": "missing", **newest}
+        raise
+    if not isinstance(response, dict) or response.get("type") != "apiChat":
+        raise RuntimeError("Unexpected native history response")
+    return response["chat"]
+
+
 def _moderated_post_state(marked: dict[str, Any]) -> bool:
     """Whether one deletion post-state row carries the moderated marker.
 
@@ -345,20 +393,13 @@ async def main() -> None:
                         await api.start_chat()
                         result: object = True
                     elif operation == "history":
-                        kind, number = args["chat_type"], args["chat_id"]
-                        before = args.get("before")
-                        if before:
-                            ref = ("#" if kind == "group" else "@") + str(int(number))
-                            response = await api.send_chat_cmd(
-                                f"/_get chat {ref} before={int(before)} count=64"
-                            )
-                            if response.get("type") != "apiChat":
-                                raise RuntimeError("Unexpected native history response")
-                            result = response["chat"]
-                        else:
-                            result = await api.api_get_chat(
-                                kind, number, args.get("count", 64)
-                            )
+                        result = await chat_history_page(
+                            api,
+                            chat_type=args["chat_type"],
+                            chat_id=args["chat_id"],
+                            before=args.get("before"),
+                            count=args.get("count", 64),
+                        )
 
                     elif operation == "events":
                         result = queue.take()
