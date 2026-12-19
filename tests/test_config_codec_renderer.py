@@ -7,6 +7,7 @@ import pytest
 from conftest import info, item, rendered
 from medre.config.loader import parse_runtime_config
 from medre.config.paths import resolve
+from medre.core.contracts.adapter import AdapterPermanentError
 from medre.core.rendering.renderer import RenderingContext
 
 from medre.adapters.simplexchat.codec import SimplexChatCodec
@@ -185,6 +186,42 @@ async def test_fake_uses_real_address_validation_and_bounded_history(config, con
     with pytest.raises(AdapterPermanentError):
         await adapter.deliver(
             rendered(payload={"text": "bad", "chat_type": "group", "chat_id": 2})
+        )
+    await adapter.stop()
+
+
+async def test_fake_allowlist_keyword_scopes_delivery_to_declared_chats(
+    config, context
+):
+    adapter = FakeSimplexChatAdapter("sx", config, chat_allowlist=("group:7",))
+    await adapter.start(context[0])
+    delivered = rendered(
+        target_channel="group:7",
+        payload={"text": "Rendered message", "chat_type": "group", "chat_id": 7},
+    )
+    await adapter.deliver(delivered)
+    assert adapter.delivered_payloads == [delivered]
+    with pytest.raises(AdapterPermanentError, match="Unconfigured SimpleX"):
+        await adapter.deliver(rendered())
+    await adapter.stop()
+
+
+async def test_fake_without_allowlist_keeps_the_default_chat_scope(context):
+    adapter = FakeSimplexChatAdapter("sx")
+    await adapter.start(context[0])
+    delivered = rendered()
+    await adapter.deliver(delivered)
+    assert adapter.delivered_payloads == [delivered]
+    with pytest.raises(AdapterPermanentError, match="Unconfigured SimpleX"):
+        await adapter.deliver(
+            rendered(
+                target_channel="group:2",
+                payload={
+                    "text": "Rendered message",
+                    "chat_type": "group",
+                    "chat_id": 2,
+                },
+            )
         )
     await adapter.stop()
 
