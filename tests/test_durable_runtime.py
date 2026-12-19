@@ -609,6 +609,81 @@ async def test_baseline_seals_mutation_revisions_and_first_restart_admits_nothin
         await second.stop()
 
 
+def prechange_inbox(config, checkpoints, items):
+    """Seed the ledger and checkpoint a pre-mutation deployment leaves."""
+    state_dir = Path(config.state_dir)
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    inbox = InboxLedger(state_dir / "inbox.sqlite", "profile-uuid")
+    inbox.admitted_many("group:1", items)
+    inbox.initialize("group:1")
+    inbox.close()
+    checkpoints["simplexchat:1:group:1"] = SimpleNamespace(
+        cursor="initialized",
+        metadata_json=json.dumps(
+            {"profile_id": "profile-uuid", "mode": "retained_ids_v1"}
+        ),
+    )
+
+
+async def test_upgrade_boundary_seals_prechange_edits_and_admits_post_boundary_edits(
+    config, context
+):
+    """A pre-mutation checkpoint's history is the boundary, not new input.
+
+    An existing retained_ids_v1 inbox can hold an item already edited when
+    the conversation was first baselined. Its upgrade start seals the
+    revision the history already carries instead of submitting it — an
+    empty mutation table is no evidence that the edit is new — while an
+    edit made after the boundary replays under its resolved revision.
+    """
+    ctx, checkpoints = context
+    # A pre-change deployment: baseline and processed IDs exist, the
+    # mutation ledger does not, and item 10 was edited before that
+    # baseline. Item 12 was created live under the old code.
+    prechange_inbox(config, checkpoints, [10, 12])
+    rows = [edited_item(10), item(12)]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(11, "Baseline edit")]
+    }
+    adapter = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await adapter.start(ctx)
+    try:
+        # The pre-baseline edit seals at the boundary; nothing submits.
+        assert not ctx.admit_inbound.called
+        assert adapter.inbox.mutation_seen("group:1", 10, "edited:v11")
+        assert adapter.inbox.mutation_boundary("group:1")
+    finally:
+        await adapter.stop()
+    # An edit made after the boundary is new: restart discovery submits it
+    # exactly once under its resolved revision, and the boundary-sealed
+    # edit stays silent.
+    ctx.admit_inbound.reset_mock()
+    rows = [edited_item(10), edited_item(12)]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(11, "Baseline edit")],
+        12: [
+            version(12, "Hello <SimpleX> & 世界"),
+            version(50, "Post-boundary edit"),
+        ],
+    }
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await second.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.edited"
+        assert call.args[0].payload == {"body": "Post-boundary edit"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:12:edited:v50"
+        )
+    finally:
+        await second.stop()
+
+
 async def test_mutations_after_baseline_admit_exactly_once_on_restart(config, context):
     """Post-baseline mutations stay recoverable under the sealed baseline."""
     ctx, _ = context

@@ -210,10 +210,17 @@ class SimplexChatAdapter(AdapterContract):
                 before: int | None = None
                 anchors: set[int] = set()
                 missed_pages: list[int | None] = []
+                # The mutation ledger's boundary: a first-use baseline
+                # establishes it together with the inbox; a checkpoint that
+                # predates the ledger establishes it through this start's
+                # boundary pass, so a revision the history already carried is
+                # never replayed as new merely because the table is empty.
+                establishing = not inbox.mutation_boundary(channel)
+                boundary_deferrals = 0
                 while True:
                     info, rows = await self._history(channel, before)
                     self._validate_conversation(info, channel)
-                    if initialized:
+                    if initialized and not establishing:
                         # Native history is chronological within a page, but
                         # pagination returns newest pages first. Preserve the
                         # cross-page order of recovered admissions.
@@ -252,6 +259,53 @@ class SimplexChatAdapter(AdapterContract):
                             )
                         if missed:
                             missed_pages.append(before)
+                    elif initialized:
+                        # Upgrade boundary pass: this channel's baseline
+                        # predates the mutation ledger, so an empty table is
+                        # no evidence that an edit-shaped row is new. Seal the
+                        # revisions the history already carries without
+                        # admitting them, exactly like a first-use baseline;
+                        # only the deletions the attribution gate accepts
+                        # would replay, and the created-admission ledger is
+                        # empty before any admission, so none do here.
+                        skip_seals: list[tuple[int, str]] = []
+                        for row in rows:
+                            kind = codec.mutation_kind(row["meta"])
+                            if kind == "deleted" and not self._recoverable_moderation(
+                                inbox, channel, row["meta"], info
+                            ):
+                                self._record_history_deletion_skip(
+                                    inbox,
+                                    channel,
+                                    row["meta"]["itemId"],
+                                    skip_seals,
+                                )
+                                continue
+                            if kind != "edited":
+                                continue
+                            if not codec.edit_eligible(info, row):
+                                # Ineligible edit rows never trigger the
+                                # version read; they stay unsealed and the
+                                # next discovery rejects them again without
+                                # native round trips.
+                                continue
+                            try:
+                                revision = await self._baseline_revision(
+                                    channel, row["meta"]["itemId"]
+                                )
+                            except NativeItemVersionUnavailable:
+                                # The boundary must not submit what it cannot
+                                # seal: an unverified lookup defers the whole
+                                # boundary to the next restart instead of
+                                # marking the ledger established.
+                                boundary_deferrals += 1
+                                continue
+                            if revision is not None:
+                                skip_seals.append((row["meta"]["itemId"], revision))
+                        if skip_seals:
+                            inbox.mutation_admitted_many(
+                                channel, skip_seals, consume_item=False
+                            )
                     else:
                         # On first use the existing history is a baseline, not
                         # an ingress replay. Batch its durable ID writes and
@@ -354,7 +408,13 @@ class SimplexChatAdapter(AdapterContract):
                     # same canonical UUIDs.
                     inbox.admitted_many(channel, admitted, created=created_ids)
                     inbox.mutation_admitted_many(channel, sealed, consume_item=True)
+                if not initialized:
+                    # A first-use baseline is itself the mutation boundary:
                     # the revisions it could not seal stay for later
+                    # discovery by the baseline contract.
+                    inbox.establish_mutation_boundary(channel)
+                elif establishing and not boundary_deferrals:
+                    inbox.establish_mutation_boundary(channel)
                 inbox.initialize(channel)
                 await self._checkpoint(channel)
             await session.call("start")
@@ -447,12 +507,13 @@ class SimplexChatAdapter(AdapterContract):
         seals.append((item_id, "deleted"))
 
     async def _baseline_revision(self, channel: str, item_id: int) -> str | None:
-        """Resolve one baseline edit row's revision without failing startup.
+        """Resolve one baseline edit row's revision without admitting it.
 
-        The baseline suppresses events, so it only seals what the typed
-        lookup resolves: an unverified lookup leaves the row unsealed for
-        restart discovery, and a terminally absent item has nothing left to
-        seal.
+        The baseline and the upgrade boundary suppress events, so they only
+        seal what the typed lookup resolves. An unverified lookup raises so
+        the caller can distinguish a deferral (the boundary stays open, the
+        row is never treated as new) from a terminally absent item, whose
+        None return leaves nothing left to seal.
         """
         try:
             resolved = await self._latest_item_version(channel, item_id)
@@ -463,7 +524,7 @@ class SimplexChatAdapter(AdapterContract):
                 item_id,
                 channel,
             )
-            return None
+            raise
         if resolved is None:
             self.absent_edit_drops += 1
             self.ctx.logger.warning(

@@ -222,10 +222,13 @@ class InboxLedger:
         # re-resolving against a native store that advanced past it.
         self.db.execute(
         )
+        # Marks that the mutation ledger's boundary is established: the
         # revisions the history carried at baseline (first use) or at an
         # upgrade of a pre-mutation checkpoint are sealed, not new. A
         # ledger that predates the marker replays its edit-shaped rows
+        # into the upgrade boundary pass instead.
         self.db.execute(
+            "CREATE TABLE IF NOT EXISTS mutation_boundaries (profile TEXT, channel TEXT, PRIMARY KEY(profile, channel))"
         )
         self.profile = profile
 
@@ -290,6 +293,11 @@ class InboxLedger:
             is not None
         )
 
+    def mutation_boundary(self, channel: str) -> bool:
+        """Whether the mutation ledger's upgrade boundary is established."""
+                "SELECT 1 FROM mutation_boundaries WHERE profile=? AND channel=?",
+    def establish_mutation_boundary(self, channel: str) -> None:
+                "INSERT OR IGNORE INTO mutation_boundaries VALUES (?,?)",
     def mutation_admitted(
         self, channel: str, item: int, revision: str, *, consume_item: bool
     ) -> None:
