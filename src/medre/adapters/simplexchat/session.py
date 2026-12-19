@@ -122,21 +122,25 @@ class SimplexChatSession:
             ready = self.ready
             if stdout is None or ready is None:
                 raise SessionError("SimpleX session is unavailable")
+            oversized = False
             while True:
                 try:
-                    line = await stdout.readline()
-                except ValueError:
+                    line = await stdout.readuntil(b"\n")
+                except asyncio.LimitOverrunError as exc:
                     # A result line longer than the reader limit never
-                    # reached a command future; the stream reader discards
-                    # the oversized line and the worker and its stream
-                    # survive, so only the in-flight command fails. The
-                    # yield lets the stream feeder deliver the rest of the
-                    # discarded line or the next one.
-                    self._lose_result_line()
-                    await asyncio.sleep(0)
+                    # reached a command future. readuntil leaves the
+                    # buffer intact, so exactly the scanned prefix is
+                    # discarded and reading resumes inside the same frame:
+                    # one oversized frame fails one in-flight command, and
+                    # every line behind its newline stays dispatchable.
+                    if not oversized:
+                        self._lose_result_line()
+                        oversized = True
+                    await stdout.read(exc.consumed)
                     continue
-                if not line:
+                except asyncio.IncompleteReadError:
                     break
+                oversized = False
                 if not line.startswith(b"SXRPC "):
                     continue
                 try:
@@ -159,8 +163,18 @@ class SimplexChatSession:
                             future.set_exception(
                                 SessionError("SimpleX native command rejected")
                             )
-                        else:
+                        elif "result" in record:
                             future.set_result(record["result"])
+                        else:
+                            # A result record without either payload is one
+                            # unreadable reply, not a failed worker: the
+                            # matching command fails recoverably and the
+                            # surviving stream keeps being read.
+                            future.set_exception(
+                                SessionError(
+                                    "SimpleX native result line was unreadable"
+                                )
+                            )
                 else:
                     raise SessionError("SimpleX native worker failed")
         except Exception:
@@ -189,7 +203,9 @@ class SimplexChatSession:
                     SessionError("SimpleX native result line was unreadable")
                 )
 
-    async def call(self, operation: str, **args: Any) -> Any:
+    async def call(
+        self, operation: str, *, contained_deadline: bool = False, **args: Any
+    ) -> Any:
         async with self.lock:
             if (
                 self.failed
@@ -218,7 +234,18 @@ class SimplexChatSession:
                 asyncio.CancelledError,
                 BrokenPipeError,
                 ConnectionResetError,
-            ):
+            ) as exc:
+                if isinstance(exc, TimeoutError) and contained_deadline:
+                    # The contained deadline serves only the read-only,
+                    # idempotent item-version lookup: a late answer cannot
+                    # corrupt state, so the pending id is retired (its late
+                    # result line is ignored) and the owned worker keeps
+                    # running for the retry. Every other operation and every
+                    # transport failure keeps the abort-on-uncertain policy.
+                    self.pending.pop(command, None)
+                    raise SessionError(
+                        "SimpleX native command outcome is uncertain"
+                    ) from None
                 await self.stop()
                 task = asyncio.current_task()
                 if task is None or task.cancelling():

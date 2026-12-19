@@ -558,6 +558,33 @@ async def test_edit_body_comes_from_the_max_version_row_not_the_feed_row(
         await adapter.stop()
 
 
+async def test_newest_only_reply_admits_the_event_the_full_list_admitted(
+    config, context
+):
+    """The worker's shaped newest-row reply resolves like the full list.
+
+    The item-versions reply carries only the max-id version row, so the
+    adapter's resolution and admission stay identical to the full-list
+    contract the same native store served before the shaping.
+    """
+    ctx, _ = context
+    session = NativeSession(
+        config, versions={30: [version(7, "Hello"), version(12, "Edited body")]}
+    )
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(edited_item(30, text="Hello"))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.edited"
+        assert event.payload == {"body": "Edited body"}
+        assert event.source_native_ref.native_message_id.endswith(":item:30:edited:v12")
+        await wait_until(lambda: adapter.state == "healthy" and not session.events)
+    finally:
+        await adapter.stop()
+
+
 class SessionFailureVersions(NativeSession):
     """A session whose item-version lookups fail inside the session.
 
