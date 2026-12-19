@@ -92,8 +92,12 @@ async def chat_item_versions(
 
     Version rows live in ``chat_item_versions``, not on event or history
     rows; the lookup therefore verifies active user, conversation and exact
-    item identity before handing the rows on. ``verified`` carries those
-    rows. ``absent`` is terminal: the store reports the item missing
+    item identity before handing the rows on. ``verified`` carries exactly
+    the newest of those rows — the adapter resolves only the max-id row,
+    so the full list never crosses the wire (the one response-size
+    exception to the recorded containment decision that otherwise leaves
+    the session reader's line limit as the boundary; owner ruling
+    2026-12-19). ``absent`` is terminal: the store reports the item missing
     (``ChatAPIError.store_error_type == "chatItemNotFound"``) or a verified
     exact item is now deleted or moderated with no version rows left.
     ``unverified`` covers a failed read, every identity or shape
@@ -102,7 +106,10 @@ async def chat_item_versions(
     client synthesizes one row when the store holds none), so an omitted
     or non-list value is a malformed reply, never authoritative history —
     so the caller can keep the triggering row retryable instead of
-    trusting a volatile ``updatedAt`` stamp.
+    trusting a volatile ``updatedAt`` stamp. Any row whose
+    ``chatItemVersionId`` is not a usable integer is the same malformed
+    reply: the outcome stays ``unverified`` rather than silently dropping
+    history the caller cannot distinguish from absence.
     """
     from .codec import chat_channel
 
@@ -167,7 +174,14 @@ async def chat_item_versions(
         if isinstance(marker, dict) and marker.get("type") in {"deleted", "moderated"}:
             return {"outcome": "absent"}
         return {"outcome": "unverified"}
-    return {"outcome": "verified", "versions": versions}
+    newest: dict[str, Any] | None = None
+    for row in versions:
+        version_id = row.get("chatItemVersionId") if isinstance(row, dict) else None
+        if type(version_id) is not int or not 1 <= version_id <= 2**63 - 1:
+            return {"outcome": "unverified"}
+        if newest is None or version_id > newest["chatItemVersionId"]:
+            newest = row
+    return {"outcome": "verified", "version": newest}
 
 
 def _moderated_post_state(marked: dict[str, Any]) -> bool:

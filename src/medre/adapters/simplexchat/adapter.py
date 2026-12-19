@@ -834,8 +834,9 @@ class SimplexChatAdapter(AdapterContract):
         Edit admission revisions key on this monotonic id and the edit body
         comes from the same row, so key and body must resolve from one
         snapshot: the worker's typed item-info read returns the verified
-        rows and the max-id row's ``msgContent`` is the only edit body
-        source, and the resolved row must carry the fields decode needs —
+        newest (max-id) row alone and that row's ``msgContent`` is the
+        only edit body source, and the resolved row must carry the fields
+        decode needs —
         a ``msgContent`` body and a parseable ``itemVersionTs`` — or the
         lookup refuses it: resolving a row the codec would reject would
         seal its revision without an event and suppress a later complete
@@ -854,14 +855,20 @@ class SimplexChatAdapter(AdapterContract):
             raise SessionError("SimpleX session is unavailable")
         try:
             result = await session.call(
-                "item_versions", chat_type=kind, chat_id=number, item_id=item_id
+                "item_versions",
+                chat_type=kind,
+                chat_id=number,
+                item_id=item_id,
+                contained_deadline=True,
             )
         except SessionError as exc:
             # A session deadline or an unreadable result line on this lookup
             # is recoverable in both ingress paths: no verified answer was
             # produced, so the edit stays retryable — deferred at startup,
             # degraded in live ingress — instead of aborting startup or
-            # stopping the native owner. Restart discovery recovers it.
+            # stopping the native owner. This read-only idempotent call
+            # carries the session's contained deadline, so the same session
+            # survives to serve the retry. Restart discovery recovers it.
             raise NativeItemVersionUnavailable(
                 "SimpleX item version lookup failed inside the session"
             ) from exc
@@ -876,23 +883,12 @@ class SimplexChatAdapter(AdapterContract):
             raise NativeItemVersionUnavailable(
                 "SimpleX item version lookup did not verify the item"
             )
-        rows = result.get("versions")
-        if not isinstance(rows, list) or not rows:
+        row = result.get("version")
+        version_id = row.get("chatItemVersionId") if isinstance(row, Mapping) else None
+        if type(version_id) is not int or not 1 <= version_id <= 2**63 - 1:
             raise NativeItemVersionUnavailable(
                 "SimpleX item version rows lack usable version ids"
             )
-        latest: tuple[int, Mapping[str, Any]] | None = None
-        for row in rows:
-            version_id = (
-                row.get("chatItemVersionId") if isinstance(row, Mapping) else None
-            )
-            if type(version_id) is not int or not 1 <= version_id <= 2**63 - 1:
-                raise NativeItemVersionUnavailable(
-                    "SimpleX item version rows lack usable version ids"
-                )
-            if latest is None or version_id > latest[0]:
-                latest = (version_id, row)
-        version_id, row = latest
         content = row.get("msgContent")
         if (
             not isinstance(content, Mapping)
