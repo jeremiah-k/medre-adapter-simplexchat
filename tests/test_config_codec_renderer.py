@@ -108,14 +108,12 @@ def test_malformed_or_media_items_are_excluded(config, field, value):
 @pytest.mark.parametrize(
     "values",
     [
-        {"itemEdited": True},
-        {"itemDeleted": {"type": "deleted"}},
         {"itemLive": True},
         {"itemId": True},
         {"itemTs": "2026-10-18T12:00:00"},
     ],
 )
-def test_mutations_and_invalid_identity_are_excluded(config, values):
+def test_invalid_live_or_identity_rows_are_excluded(config, values):
     row = item()
     row["meta"].update(values)
     assert SimplexChatCodec(config, "profile").decode(info(), row) is None

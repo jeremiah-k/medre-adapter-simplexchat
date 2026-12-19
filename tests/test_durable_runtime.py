@@ -1,13 +1,25 @@
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import NativeSession, attempt, item, rendered, wait_until
+from conftest import (
+    UPDATED_AT,
+    NativeSession,
+    attempt,
+    deleted_item,
+    edited_item,
+    item,
+    rendered,
+    version,
+    wait_until,
+)
 from medre.core.contracts.adapter import AdapterPermanentError
 
 from medre.adapters.simplexchat.adapter import SimplexChatAdapter
-from medre.adapters.simplexchat.state import ProfileLease
+from medre.adapters.simplexchat.session import SessionError
+from medre.adapters.simplexchat.state import InboxLedger, ProfileLease
 
 
 def test_exclusive_profile_namespace_survives_ownership_release(config):
@@ -150,6 +162,1111 @@ async def test_uncertain_native_handoff_blocks_resubmission_across_restart(
         assert not second.sent
     finally:
         await adapter.stop()
+
+
+async def test_live_edit_admits_mutation_once_and_keeps_created_ledger(config, context):
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        assert ctx.admit_inbound.call_args.args[0].event_kind == "message.created"
+        session.incoming(edited_item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.edited"
+        assert (
+            event.relations[0].target_native_ref.native_message_id
+            == "profile-uuid:user:1:group:1:item:7"
+        )
+        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v7")
+        assert ctx.admit_inbound.call_args.args[1] == "live"
+        assert adapter.inbox.contains("group:1", 7)
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v7")
+        # A read bump of chat_items.updated_at (the native client stamps it
+        # on reads) cannot manufacture a second revision: itemVersions stay
+        # put, so the replayed row dedups under the same version key.
+        session.incoming(edited_item(7, updated_at="2026-12-18T00:00:00Z"))
+        await wait_until(lambda: not session.events)
+        assert ctx.admit_inbound.await_count == 2
+    finally:
+        await adapter.stop()
+
+
+async def test_remote_delete_admits_mutation_and_scopes_the_original(config, context):
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(deleted_item(8))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.deleted"
+        assert event.relations[0].relation_type == "delete"
+        assert (
+            event.relations[0].target_native_ref.native_message_id
+            == "profile-uuid:user:1:group:1:item:8"
+        )
+        assert adapter.inbox.contains("group:1", 8)
+        assert adapter.inbox.mutation_seen("group:1", 8, "deleted")
+    finally:
+        await adapter.stop()
+
+
+async def test_failed_mutation_admission_retries_without_sealing(config, context):
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        ctx.admit_inbound.side_effect = RuntimeError("storage unavailable")
+        session.incoming(edited_item(7))
+        await wait_until(lambda: adapter.admission_failures > 0)
+        original = ctx.admit_inbound.call_args.args[0].event_id
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v7")
+        ctx.admit_inbound.side_effect = None
+        await wait_until(lambda: adapter.state == "healthy")
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        assert ctx.admit_inbound.call_args.args[0].event_id == original
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v7")
+    finally:
+        await adapter.stop()
+
+
+async def test_restart_recovers_edited_rows_without_created_backfill_or_repeat(
+    config, context
+):
+    ctx, _ = context
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [item(10)])
+    )
+    await first.start(ctx)
+    await first.stop()
+    rows = [item(10), edited_item(13)]
+    ctx.admit_inbound.reset_mock()
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await second.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.edited"
+        assert call.args[1] == "recovered"
+        assert second.inbox.contains("group:1", 13)
+        assert second.inbox.mutation_seen("group:1", 13, "edited:v13")
+    finally:
+        await second.stop()
+    ctx.admit_inbound.reset_mock()
+    replayed = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await replayed.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+    finally:
+        await replayed.stop()
+
+
+async def test_recovery_ledger_writes_batch_by_history_page(
+    config, context, monkeypatch
+):
+    """Baseline sealing, recovery replay and skip seals commit per page.
+
+    The ledger runs with ``synchronous=FULL``, so one synchronous commit
+    per recovered mutation stalls the page: completed revisions and their
+    consumed IDs batch into one page transaction, like the recovered ID
+    writes already do. Live ingress keeps the per-record transaction.
+    """
+    ctx, _ = context
+    calls: list[str] = []
+    real_single = InboxLedger.mutation_admitted
+    real_many = getattr(InboxLedger, "mutation_admitted_many", None)
+
+    def spy_single(self, channel, item_id, revision, *, consume_item):
+        calls.append(f"single:{item_id}:{revision}")
+        return real_single(self, channel, item_id, revision, consume_item=consume_item)
+
+    def spy_many(self, channel, revisions, *, consume_item):
+        calls.append(f"many:{len(revisions)}:{consume_item}")
+        return real_many(self, channel, revisions, consume_item=consume_item)
+
+    monkeypatch.setattr(InboxLedger, "mutation_admitted", spy_single)
+    monkeypatch.setattr(InboxLedger, "mutation_admitted_many", spy_many, raising=False)
+
+    def commits():
+        return [call for call in calls if call.startswith("many")]
+
+    # First use: the baseline seals its edit revision in the page batch.
+    baseline = SimplexChatAdapter(
+        config,
+        session_factory=lambda _: NativeSession(config, [item(10), edited_item(20)]),
+    )
+    await baseline.start(ctx)
+    sealed_at_baseline = baseline.inbox.mutation_seen("group:1", 20, "edited:v20")
+    await baseline.stop()
+    assert commits() == ["many:1:False"]
+    assert not [call for call in calls if call.startswith("single")]
+    assert sealed_at_baseline
+    calls.clear()
+
+    # Restart: discovery seals the unattributable deletion and the replay
+    # seals the admitted edit, each batched once per page.
+    rows = [
+        edited_item(10, text="newer"),
+        deleted_item(40),
+    ]
+    session = NativeSession(config, rows, versions={10: [version(13, "newer")]})
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        assert ctx.admit_inbound.call_args.args[0].event_kind == "message.edited"
+        assert adapter.recovery_deletion_skips == 1
+        assert adapter.inbox.mutation_seen("group:1", 10, "edited:v13")
+        assert adapter.inbox.contains("group:1", 10)
+        assert adapter.inbox.mutation_seen("group:1", 40, "deleted")
+        assert sorted(commits()) == ["many:1:False", "many:1:True"]
+        assert not [call for call in calls if call.startswith("single")]
+    finally:
+        await adapter.stop()
+
+
+async def test_failed_admission_keeps_the_resolved_edit_stable(config, context):
+    """An admission retry reuses the held resolution instead of advancing.
+
+    The live retry keeps the feed row, not the admitted event: the
+    resolved version and revision ride with the record until admission
+    and the ledger seal succeed, so the retry submits the same canonical
+    UUID even when the native store gained a newer version meanwhile.
+    """
+    ctx, _ = context
+    session = NativeSession(config, versions={30: [version(12, "v12 body")]})
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        ctx.admit_inbound.side_effect = RuntimeError("storage unavailable")
+        session.incoming(edited_item(30, text="feed text"))
+        await wait_until(lambda: adapter.admission_failures > 0)
+        first = ctx.admit_inbound.call_args.args[0]
+        assert first.payload == {"body": "v12 body"}
+        # The native store gains v15 before the retry: re-resolving would
+        # submit a different UUID and drop v12 on the floor.
+        session.versions[30].append(version(15, "v15 body"))
+        ctx.admit_inbound.side_effect = None
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        await wait_until(lambda: adapter.state == "healthy")
+        second = ctx.admit_inbound.call_args.args[0]
+        assert second.event_id == first.event_id
+        assert second.payload == {"body": "v12 body"}
+        assert adapter.inbox.mutation_seen("group:1", 30, "edited:v12")
+        assert not adapter.inbox.mutation_seen("group:1", 30, "edited:v15")
+        assert len([call for call in session.calls if call[0] == "item_versions"]) == 1
+    finally:
+        await adapter.stop()
+
+
+async def test_malformed_version_rows_stay_retryable_and_unsealed(config, context):
+    """A row the codec would reject must not resolve, seal or consume.
+
+    A version row with a usable id but without the fields decode needs —
+    a parseable ``itemVersionTs`` or a ``msgContent`` body — used to
+    resolve, produce no event and still seal its revision, suppressing a
+    later complete lookup of the same version. A well-formed non-text
+    version keeps consuming the edit without an event, under its
+    resolved revision.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        # A valid id with valid text but no usable timestamp is malformed.
+        session.versions[7] = [version(41, "body", itemVersionTs=None)]
+        session.incoming(edited_item(7))
+        await wait_until(lambda: adapter.state == "degraded")
+        assert ctx.admit_inbound.await_count == 1
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v41")
+        # A missing msgContent body is malformed the same way.
+        session.versions[7] = [{"chatItemVersionId": 42, "itemVersionTs": UPDATED_AT}]
+        await wait_until(lambda: adapter.admission_failures >= 2)
+        assert ctx.admit_inbound.await_count == 1
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v42")
+        # A text-typed version without a text field is malformed the same
+        # way: resolving and sealing it would suppress the later complete
+        # lookup of the same version.
+        session.versions[7] = [version(44, msgContent={"type": "text"})]
+        await wait_until(lambda: adapter.admission_failures >= 3)
+        assert ctx.admit_inbound.await_count == 1
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v44")
+        # The later complete lookup of the same version admits it.
+        session.versions[7] = [version(44, "Complete body")]
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        await wait_until(lambda: adapter.state == "healthy")
+        assert ctx.admit_inbound.call_args.args[0].payload == {"body": "Complete body"}
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v44")
+        # A well-formed non-text version still consumes the edit without
+        # an event, under its resolved revision.
+        session.versions[7] = [
+            version(43, msgContent={"type": "file", "name": "notes.pdf"})
+        ]
+        session.incoming(edited_item(7))
+        await wait_until(lambda: not session.events)
+        assert ctx.admit_inbound.await_count == 2
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v43")
+    finally:
+        await adapter.stop()
+
+
+async def test_unverified_version_lookup_keeps_the_edit_retryable(config, context):
+    """A failed or unverified item-info lookup never seals or drops the row."""
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.versions[7] = None
+        session.incoming(edited_item(7))
+        await wait_until(lambda: adapter.state == "degraded")
+        assert ctx.admit_inbound.await_count == 1
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v12")
+        # Malformed version rows stay unverified: the retry never falls back
+        # to the volatile updatedAt stamp.
+        session.versions[7] = [{"chatItemVersionId": "12"}]
+        await wait_until(lambda: adapter.admission_failures >= 2)
+        assert ctx.admit_inbound.await_count == 1
+        # Once the lookup verifies, the still-pending row admits unchanged.
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        await wait_until(lambda: adapter.state == "healthy")
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v12")
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v12")
+    finally:
+        await adapter.stop()
+
+
+async def test_absent_item_drops_the_pending_edit_and_admits_the_next_event(
+    config, context
+):
+    """A terminal-absent edit row drops with evidence; the queue advances."""
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.versions[7] = {"outcome": "absent"}
+        session.incoming(edited_item(7))
+        session.incoming(item(9))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.created"
+        assert event.source_native_ref.native_message_id.endswith(":item:9")
+        assert adapter.absent_edit_drops == 1
+        assert not adapter.inbox.mutation_seen("group:1", 7, "deleted")
+        # The drop is terminal, not a degradation: the loop stays healthy.
+        await wait_until(lambda: adapter.state == "healthy")
+    finally:
+        await adapter.stop()
+
+
+async def test_ineligible_edit_rows_never_read_versions(config, context):
+    """Direction-gated edits drop before the native version lookup.
+
+    The pinned subscriber can emit a text update for an ineligible row
+    (a channel-as-sender item reads as groupSnd to the codec): the row
+    must be rejected without the lookup, whose unverified outcome would
+    otherwise strand live admission behind a row no version can fix.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(edited_item(30, chatDir={"type": "groupSnd"}))
+        await wait_until(lambda: adapter.state == "healthy" and not session.events)
+        assert not ctx.admit_inbound.called
+        assert not any(op == "item_versions" for op, _ in session.calls)
+        assert not adapter.inbox.mutation_seen("group:1", 30, "edited:v30")
+    finally:
+        await adapter.stop()
+
+
+async def test_ineligible_history_edits_skip_baseline_lookups(config, context):
+    """The first-use baseline gates edit rows before their version reads."""
+    ctx, _ = context
+    session = NativeSession(
+        config, [item(10), edited_item(11, chatDir={"type": "groupSnd"})]
+    )
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert not any(op == "item_versions" for op, _ in session.calls)
+        assert not adapter.inbox.mutation_seen("group:1", 11, "edited:v11")
+        assert adapter.inbox.initialized("group:1")
+        assert adapter.inbox.contains("group:1", 10)
+    finally:
+        await adapter.stop()
+
+
+async def test_edit_body_comes_from_the_max_version_row_not_the_feed_row(
+    config, context
+):
+    """Key and body resolve from one snapshot: a stale feed text never wins."""
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        # The max version row carries "Latest"; the feed row still carries
+        # the stale baseline text under the same item.
+        session.versions[7] = [version(7, "Stale"), version(12, "Latest")]
+        session.incoming(edited_item(7, text="Stale"))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.edited"
+        assert event.payload == {"body": "Latest"}
+        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v12")
+        # The later feed row for v12 dedups; the next version admits once.
+        session.incoming(
+            edited_item(7, text="Latest", updated_at="2026-12-18T00:00:00Z")
+        )
+        session.versions[7].append(version(15, "Second"))
+        session.incoming(edited_item(7, text="Latest"))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 3)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.payload == {"body": "Second"}
+        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v15")
+        await wait_until(lambda: not session.events)
+        assert ctx.admit_inbound.await_count == 3
+    finally:
+        await adapter.stop()
+
+
+class SessionFailureVersions(NativeSession):
+    """A session whose item-version lookups fail inside the session.
+
+    A deadline or an unreadable result line raises ``SessionError`` out of
+    ``session.call`` without a verified answer, in both ingress paths.
+    """
+
+    def __init__(self, config, rows=None, versions=None):
+        super().__init__(config, rows, versions)
+        self.fail_versions = True
+
+    async def call(self, op, **args):
+        if op == "item_versions" and self.fail_versions:
+            raise SessionError("SimpleX native result line was unreadable")
+        return await super().call(op, **args)
+
+
+async def test_session_failure_degrades_the_edit_and_keeps_the_owner(config, context):
+    """A session failure on the item-version lookup stays retryable.
+
+    No verified answer means no event and no seal: live ingress degrades
+    that one edit while the session survives, startup defers the row
+    instead of aborting, and the edit recovers once the lookup answers.
+    """
+    ctx, _ = context
+    session = SessionFailureVersions(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.incoming(edited_item(7))
+        await wait_until(lambda: adapter.state == "degraded")
+        assert ctx.admit_inbound.await_count == 1
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v7")
+        # The native owner survived the failed lookup.
+        assert not session.closed
+        assert session.started
+        # Once the lookup answers, the still-pending record admits.
+        session.fail_versions = False
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        await wait_until(lambda: adapter.state == "healthy")
+        assert ctx.admit_inbound.call_args.args[
+            0
+        ].source_native_ref.native_message_id.endswith(":item:7:edited:v12")
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v12")
+    finally:
+        await adapter.stop()
+    # Startup takes the same deferral instead of aborting.
+    ctx.admit_inbound.reset_mock()
+    failing = SessionFailureVersions(config, [edited_item(10)])
+    second = SimplexChatAdapter(config, session_factory=lambda _: failing)
+    await second.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert not second.inbox.mutation_seen("group:1", 10, "edited:v10")
+        assert not failing.closed
+        assert second.state == "healthy"
+    finally:
+        await second.stop()
+    # The deferred row recovers once the lookup verifies.
+    ctx.admit_inbound.reset_mock()
+    rows = [edited_item(10)]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(42, "Offline edit")]
+    }
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await third.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        assert third.inbox.mutation_seen("group:1", 10, "edited:v42")
+    finally:
+        await third.stop()
+
+
+async def test_failed_recovery_admission_retries_the_original_revision(config, context):
+    """A failed admission persists the resolved revision across restarts.
+
+    If admission of recovered v42 fails, the resolution survives the
+    failed startup: the next restart retries v42 under its original UUID
+    even though the native store has gained v50, and only a later restart
+    recovers v50 as its own distinct revision.
+    """
+    ctx, _ = context
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [item(10)])
+    )
+    await first.start(ctx)
+    await first.stop()
+    ctx.admit_inbound.side_effect = RuntimeError("admission refused")
+    rows = [edited_item(10)]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(42, "Offline edit")]
+    }
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    with pytest.raises(RuntimeError, match="admission refused"):
+        await second.start(ctx)
+    # The resolution persisted before the failed attempt; the failed
+    # startup closed the adapter's own ledger, so read it through a fresh
+    # handle.
+    ledger = InboxLedger(Path(config.state_dir) / "inbox.sqlite", "profile-uuid")
+    try:
+        pending = ledger.pending_edit("group:1", 10)
+        assert pending is not None
+        assert pending[0] == 42
+        assert pending[1]["msgContent"]["text"] == "Offline edit"
+    finally:
+        ledger.close()
+    # The native store gains v50 before the next startup.
+    ctx.admit_inbound.side_effect = None
+    ctx.admit_inbound.reset_mock()
+    versions[10].append(version(50, "Newer edit"))
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await third.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].payload == {"body": "Offline edit"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:10:edited:v42"
+        )
+        assert third.inbox.mutation_seen("group:1", 10, "edited:v42")
+        assert not third.inbox.mutation_seen("group:1", 10, "edited:v50")
+        assert third.inbox.pending_edit("group:1", 10) is None
+    finally:
+        await third.stop()
+    # The newer edit stays a distinct revision for the next restart.
+    ctx.admit_inbound.reset_mock()
+    fourth = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await fourth.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].payload == {"body": "Newer edit"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:10:edited:v50"
+        )
+    finally:
+        await fourth.stop()
+
+
+async def test_unverified_recovery_lookup_defers_without_aborting_startup(
+    config, context
+):
+    """Startup tolerates an unverified recovery lookup and retries next restart."""
+    ctx, _ = context
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [item(10)])
+    )
+    await first.start(ctx)
+    await first.stop()
+    ctx.admit_inbound.reset_mock()
+    restart = NativeSession(config, [edited_item(10)])
+    restart.versions[10] = None
+    second = SimplexChatAdapter(config, session_factory=lambda _: restart)
+    await second.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert not second.inbox.mutation_seen("group:1", 10, "edited:v10")
+        assert second.state == "healthy"
+    finally:
+        await second.stop()
+    # The row stayed unsealed, so a later restart admits it once it verifies.
+    ctx.admit_inbound.reset_mock()
+    resolved = NativeSession(config, [edited_item(10)])
+    resolved.versions[10] = [
+        version(10, "Hello <SimpleX> & 世界"),
+        version(42, "Offline edit"),
+    ]
+    third = SimplexChatAdapter(config, session_factory=lambda _: resolved)
+    await third.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        assert ctx.admit_inbound.call_args.args[0].payload == {"body": "Offline edit"}
+        assert third.inbox.mutation_seen("group:1", 10, "edited:v42")
+    finally:
+        await third.stop()
+
+
+async def test_baseline_seals_mutation_revisions_and_first_restart_admits_nothing(
+    config, context
+):
+    """Baseline suppression must not leak the mutation history to restart #1."""
+    ctx, checkpoints = context
+    rows = [item(10), edited_item(11), deleted_item(12)]
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await first.start(ctx)
+    assert not ctx.admit_inbound.called
+    assert first.inbox.contains("group:1", 10)
+    assert first.inbox.mutation_seen("group:1", 11, "edited:v11")
+    assert first.inbox.mutation_seen("group:1", 12, "deleted")
+    await first.stop()
+    ctx.admit_inbound.reset_mock()
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await second.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert second.recovery_deletion_skips == 0
+        assert checkpoints["simplexchat:1:group:1"].cursor == "initialized"
+    finally:
+        await second.stop()
+
+
+def prechange_inbox(config, checkpoints, items):
+    """Seed the ledger and checkpoint a pre-mutation deployment leaves."""
+    state_dir = Path(config.state_dir)
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    inbox = InboxLedger(state_dir / "inbox.sqlite", "profile-uuid")
+    inbox.admitted_many("group:1", items)
+    inbox.initialize("group:1")
+    inbox.close()
+    checkpoints["simplexchat:1:group:1"] = SimpleNamespace(
+        cursor="initialized",
+        metadata_json=json.dumps(
+            {"profile_id": "profile-uuid", "mode": "retained_ids_v1"}
+        ),
+    )
+
+
+async def test_upgrade_boundary_seals_prechange_edits_and_admits_post_boundary_edits(
+    config, context
+):
+    """A pre-mutation checkpoint's history is the boundary, not new input.
+
+    An existing retained_ids_v1 inbox can hold an item already edited when
+    the conversation was first baselined. Its upgrade start seals the
+    revision the history already carries instead of submitting it — an
+    empty mutation table is no evidence that the edit is new — while an
+    edit made after the boundary replays under its resolved revision.
+    """
+    ctx, checkpoints = context
+    # A pre-change deployment: baseline and processed IDs exist, the
+    # mutation ledger does not, and item 10 was edited before that
+    # baseline. Item 12 was created live under the old code.
+    prechange_inbox(config, checkpoints, [10, 12])
+    rows = [edited_item(10), item(12)]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(11, "Baseline edit")]
+    }
+    adapter = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await adapter.start(ctx)
+    try:
+        # The pre-baseline edit seals at the boundary; nothing submits.
+        assert not ctx.admit_inbound.called
+        assert adapter.inbox.mutation_seen("group:1", 10, "edited:v11")
+        assert adapter.inbox.mutation_boundary("group:1")
+    finally:
+        await adapter.stop()
+    # An edit made after the boundary is new: restart discovery submits it
+    # exactly once under its resolved revision, and the boundary-sealed
+    # edit stays silent.
+    ctx.admit_inbound.reset_mock()
+    rows = [edited_item(10), edited_item(12)]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(11, "Baseline edit")],
+        12: [
+            version(12, "Hello <SimpleX> & 世界"),
+            version(50, "Post-boundary edit"),
+        ],
+    }
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await second.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.edited"
+        assert call.args[0].payload == {"body": "Post-boundary edit"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:12:edited:v50"
+        )
+    finally:
+        await second.stop()
+
+
+async def test_mutations_after_baseline_admit_exactly_once_on_restart(config, context):
+    """Post-baseline mutations stay recoverable under the sealed baseline."""
+    ctx, _ = context
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [item(10)])
+    )
+    await first.start(ctx)
+    await first.stop()
+    # An edit landing offline after the baseline resolves a higher version
+    # id and admits exactly once.
+    ctx.admit_inbound.reset_mock()
+    rows = [edited_item(10, updated_at="2026-12-18T00:00:00Z")]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(42, "Offline edit")]
+    }
+    session = NativeSession(config, rows, versions)
+    second = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await second.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].payload == {"body": "Offline edit"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:10:edited:v42"
+        )
+        assert second.inbox.mutation_seen("group:1", 10, "edited:v42")
+        # A live created admission joins the created-admission ledger.
+        session.incoming(item(20))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+    finally:
+        await second.stop()
+    # A moderated deletion by another member is attributable and admits
+    # once for the live-admitted item; the baselined item's created never
+    # reached core, so its moderation skips and seals instead.
+    ctx.admit_inbound.reset_mock()
+    moderated = [
+        deleted_item(10, deleted_type="moderated", deleted_by="remote-member"),
+        deleted_item(20, deleted_type="moderated", deleted_by="remote-member"),
+    ]
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, moderated)
+    )
+    await third.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.deleted"
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:20:deleted"
+        )
+        assert third.recovery_deletion_skips == 1
+        assert third.inbox.mutation_seen("group:1", 10, "deleted")
+        assert third.inbox.mutation_seen("group:1", 20, "deleted")
+    finally:
+        await third.stop()
+    # Both replays stay idempotent across a further restart.
+    ctx.admit_inbound.reset_mock()
+    fourth = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, moderated)
+    )
+    await fourth.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+    finally:
+        await fourth.stop()
+
+
+async def test_baseline_edit_with_an_absent_item_does_not_fail_startup(config, context):
+    """An unresolvable baseline lookup defers; startup and restarts survive."""
+    ctx, _ = context
+    rows = [edited_item(11)]
+    session = NativeSession(config, rows)
+    session.versions[11] = {"outcome": "absent"}
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert adapter.absent_edit_drops == 1
+        assert not adapter.inbox.mutation_seen("group:1", 11, "edited:v11")
+    finally:
+        await adapter.stop()
+    # The unsealed edit row re-enters restart discovery and drops again.
+    ctx.admit_inbound.reset_mock()
+    restart = NativeSession(config, rows)
+    restart.versions[11] = {"outcome": "absent"}
+    second = SimplexChatAdapter(config, session_factory=lambda _: restart)
+    await second.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert second.absent_edit_drops == 1
+    finally:
+        await second.stop()
+
+
+async def test_second_edit_with_higher_version_admits_once_under_a_new_uuid(
+    config, context
+):
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
+        session.incoming(edited_item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        first = ctx.admit_inbound.call_args.args[0]
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+            version(15, "Second body"),
+        ]
+        session.incoming(edited_item(7, text="Second body"))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 3)
+        second = ctx.admit_inbound.call_args.args[0]
+        assert second.event_kind == "message.edited"
+        assert second.payload == {"body": "Second body"}
+        assert second.event_id != first.event_id
+        assert second.source_native_ref.native_message_id.endswith(":item:7:edited:v15")
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v15")
+        # Replaying the sealed revision admits nothing further; the next
+        # admission is the unrelated created item that proves the ordering.
+        session.incoming(
+            edited_item(7, text="Second body", updated_at="2026-12-18T00:00:00Z")
+        )
+        session.incoming(item(9))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 4)
+        assert ctx.admit_inbound.call_args.args[0].event_kind == "message.created"
+    finally:
+        await adapter.stop()
+
+
+async def test_restart_admits_offline_edits_to_admitted_items_once(config, context):
+    """Discovery compares an admitted item's version id against the ledger."""
+    ctx, _ = context
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [item(10)])
+    )
+    await first.start(ctx)
+    await first.stop()
+    # The admitted item is edited while the adapter is offline: the history
+    # row now carries the edit marker and native versions gained a higher id.
+    rows = [edited_item(10, updated_at="2026-12-18T00:00:00Z")]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(42, "Offline edit")]
+    }
+    ctx.admit_inbound.reset_mock()
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await second.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.edited"
+        assert call.args[1] == "recovered"
+        assert call.args[0].payload == {"body": "Offline edit"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:10:edited:v42"
+        )
+        assert second.inbox.mutation_seen("group:1", 10, "edited:v42")
+    finally:
+        await second.stop()
+    # The same replay across another restart stays idempotent.
+    ctx.admit_inbound.reset_mock()
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await third.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+    finally:
+        await third.stop()
+
+
+async def test_restart_skips_unattributable_deleted_rows_and_records_the_skip(
+    config, context
+):
+    """History cannot attribute a plain deletion, so recovery fabricates none."""
+    ctx, _ = context
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [item(10)])
+    )
+    await first.start(ctx)
+    await first.stop()
+    # The admitted item is deleted while the adapter is offline: the history
+    # row now carries the marked post-state, but a plain deleted row carries
+    # no actor — a local hide and a remote delete are indistinguishable.
+    ctx.admit_inbound.reset_mock()
+    session = NativeSession(config, [deleted_item(10)])
+    second = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await second.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert second.recovery_deletion_skips == 1
+        assert second.inbox.mutation_seen("group:1", 10, "deleted")
+        # The live byUser=False path is unchanged: a marked toChatItem still
+        # admits message.deleted.
+        session.incoming(deleted_item(11))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.deleted"
+        assert ctx.admit_inbound.call_args.args[1] == "live"
+        assert event.source_native_ref.native_message_id.endswith(":item:11:deleted")
+    finally:
+        await second.stop()
+    # The skip is sealed: a further restart stays silent and does not re-count.
+    ctx.admit_inbound.reset_mock()
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [deleted_item(10)])
+    )
+    await third.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert third.recovery_deletion_skips == 0
+    finally:
+        await third.stop()
+
+
+async def test_moderated_deletions_by_another_member_recover_exactly_once(
+    config, context
+):
+    """Moderation names its actor, so a remote moderator's deletion recovers."""
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        # The created event admitted to core, so the item carries the
+        # prior-visibility evidence the recovery guard requires.
+        session.incoming(item(10))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+    finally:
+        await adapter.stop()
+    ctx.admit_inbound.reset_mock()
+    rows = [deleted_item(10, deleted_type="moderated", deleted_by="remote-member")]
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await second.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.deleted"
+        assert call.args[1] == "recovered"
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:10:deleted"
+        )
+        assert second.recovery_deletion_skips == 0
+        assert second.inbox.mutation_seen("group:1", 10, "deleted")
+    finally:
+        await second.stop()
+    # The same replay across another restart stays idempotent.
+    ctx.admit_inbound.reset_mock()
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await third.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+    finally:
+        await third.stop()
+
+
+async def test_moderation_recovery_requires_prior_admission(config, context):
+    """Only created-admission evidence recovers a moderation deletion.
+
+    The pinned client stores moderation-at-arrival rows too: the item is
+    created already marked (Subscriber.hs applyModeration creates the row
+    marked when full delete is disabled and rewrites it to the moderated
+    content when enabled), and its history shape is indistinguishable
+    from a later moderation of a visible item. The created-admission
+    ledger — not the processed-ID ledger — proves prior visibility: a
+    text item whose message.created admitted to core recovers, while a
+    codec-excluded arrival (recorded as a processed ID without a created
+    admission, like a link preview) and a baseline-suppressed item
+    fabricate no deletion. The recovered row keeps the full-delete
+    moderation rewrite shape, rcvModerated content under the marker.
+    """
+    ctx, _ = context
+    # Item 20 baselines at first use: processed, but its created never
+    # reached core, so it carries no created admission.
+    session = NativeSession(config, [item(20)])
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        # Item 10 admits as a created text event; item 30 is a
+        # codec-excluded arrival recorded as a processed ID only.
+        session.incoming(item(10))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.incoming(item(30, file={"fileId": 3}))
+        await wait_until(lambda: not session.events)
+        assert ctx.admit_inbound.await_count == 1
+        assert adapter.inbox.contains("group:1", 30)
+        assert not adapter.inbox.created_seen("group:1", 30)
+        assert not adapter.inbox.created_seen("group:1", 20)
+        assert adapter.inbox.created_seen("group:1", 10)
+    finally:
+        await adapter.stop()
+    ctx.admit_inbound.reset_mock()
+    rewrite = deleted_item(10, deleted_type="moderated", deleted_by="remote-member")
+    rewrite["content"] = {"type": "rcvModerated"}
+    rows = [
+        rewrite,
+        deleted_item(20, deleted_type="moderated", deleted_by="remote-member"),
+        deleted_item(30, deleted_type="moderated", deleted_by="remote-member"),
+    ]
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await second.start(ctx)
+    try:
+        # Only item 10's moderation recovers; item 30's excluded arrival
+        # and item 20's baseline suppression fabricate nothing.
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.deleted"
+        assert call.args[1] == "recovered"
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:10:deleted"
+        )
+        assert second.recovery_deletion_skips == 2
+        for item_id in (10, 20, 30):
+            assert second.inbox.mutation_seen("group:1", item_id, "deleted")
+    finally:
+        await second.stop()
+    # The skip seals: a further restart stays silent about both items.
+    ctx.admit_inbound.reset_mock()
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await third.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert third.recovery_deletion_skips == 0
+    finally:
+        await third.stop()
+
+
+async def test_moderation_by_the_local_member_stays_unattributable(config, context):
+    """A moderation row naming this profile's own member is not recovered."""
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(10))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+    finally:
+        await adapter.stop()
+    ctx.admit_inbound.reset_mock()
+    second = SimplexChatAdapter(
+        config,
+        session_factory=lambda _: NativeSession(
+            config,
+            [deleted_item(10, deleted_type="moderated", deleted_by="local-member")],
+        ),
+    )
+    await second.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert second.recovery_deletion_skips == 1
+    finally:
+        await second.stop()
+
+
+async def test_hard_deletes_without_post_state_stay_unrecoverable(config, context):
+    """A hard-deleted history row never classifies as a mutation.
+
+    Discovery classifies rows the history still carries; a full hard
+    delete leaves empty history, so there is no row to re-enter, no
+    mutation to seal, and no deletion to fabricate. A full-delete
+    moderation rewrite is the different case: the marked rcvModerated row
+    keeps its actor attribution, and for an item whose created never
+    reached core it skips and seals like the unattributable ones.
+    """
+    ctx, _ = context
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [item(10)])
+    )
+    await first.start(ctx)
+    await first.stop()
+    # Hard deletion: the native row is gone — discovery walks empty history.
+    ctx.admit_inbound.reset_mock()
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [])
+    )
+    await second.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert second.inbox.contains("group:1", 10)
+        assert not second.inbox.mutation_seen("group:1", 10, "deleted")
+        assert second.recovery_deletion_skips == 0
+    finally:
+        await second.stop()
+    # The moderation rewrite: rcvModerated content under a moderated
+    # marker with a remote actor. Prior visibility is unproven for the
+    # baselined item, so the rewrite skips and seals instead of recovering.
+    ctx.admit_inbound.reset_mock()
+    rewrite = deleted_item(10, deleted_type="moderated", deleted_by="remote-member")
+    rewrite["content"] = {"type": "rcvModerated"}
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [rewrite])
+    )
+    await third.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert third.recovery_deletion_skips == 1
+        assert third.inbox.mutation_seen("group:1", 10, "deleted")
+    finally:
+        await third.stop()
 
 
 async def test_malformed_live_event_fails_closed(config, context):
@@ -326,6 +1443,72 @@ def test_accepted_simplex_attempt_survives_renderer_upgrade_without_duplicate_se
             ledger.reserve(replace(original, source="retry"), "group:1", "new body")
     finally:
         ledger.close()
+
+
+async def test_replay_rereads_reapply_the_deletion_gate(config, context):
+    """Work applied between the two reads cannot fabricate a deletion.
+
+    The controller can mark a row deleted between the discovery read that
+    schedules a page and the replay re-read of the same page. The re-read
+    re-classifies under the same attribution gate: an actorless marker
+    skips and seals, a moderation of a previously admitted item recovers,
+    and the unrelated unseen row still admits.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(10))
+        session.incoming(item(11))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+    finally:
+        await adapter.stop()
+    ctx.admit_inbound.reset_mock()
+
+    class RereadMutation(NativeSession):
+        """The replay re-read sees the controller's queued work applied."""
+
+        def __init__(self, config, rows, reread_rows):
+            super().__init__(config, rows)
+            self.reread_rows = reread_rows
+            self.reads = 0
+
+        async def call(self, op, **args):
+            if op == "history":
+                self.reads += 1
+                if self.reads == 2:
+                    self.rows = self.reread_rows
+            return await super().call(op, **args)
+
+    rows = [item(10), item(11), item(20)]
+    reread = [
+        deleted_item(10),
+        deleted_item(11, deleted_type="moderated", deleted_by="remote-member"),
+        item(20),
+    ]
+    second = SimplexChatAdapter(
+        config,
+        session_factory=lambda _: RereadMutation(config, rows, reread),
+    )
+    await second.start(ctx)
+    try:
+        # Only item 11's attributed moderation and item 20's created
+        # event admit; item 10's actorless marker fabricates nothing.
+        assert ctx.admit_inbound.await_count == 2
+        kinds = [call.args[0].event_kind for call in ctx.admit_inbound.call_args_list]
+        assert kinds == ["message.deleted", "message.created"]
+        assert (
+            ctx.admit_inbound.call_args_list[0]
+            .args[0]
+            .source_native_ref.native_message_id.endswith(":item:11:deleted")
+        )
+        assert ctx.admit_inbound.call_args_list[0].args[1] == "recovered"
+        assert second.recovery_deletion_skips == 1
+        assert second.inbox.mutation_seen("group:1", 10, "deleted")
+        assert second.inbox.mutation_seen("group:1", 11, "deleted")
+    finally:
+        await second.stop()
 
 
 async def test_reused_native_handoff_preserves_original_wire_request(config, context):

@@ -29,6 +29,68 @@ items, files, controls, blocked or locally hidden group members, and partial liv
 messages MUST NOT enter the canonical stream. Metadata exports only the versioned
 public projection described by the native namespace schema.
 
+Remote chat-item mutations decode into canonical mutation events beside created
+history. A `chatItemUpdated` row whose `CIMeta.itemEdited` is set decodes as
+`message.edited` carrying the updated text and the version row's
+`itemVersionTs` timestamp, and a live remote `chatItemsDeleted` row
+(`byUser=False`, content `rcvMsgContent` or `rcvModerated`, `itemDeleted` type
+`deleted`) decodes as `message.deleted` carrying the deletion's `deletedTs`
+(or `CIMeta.updatedAt` when absent); each carries exactly one scoped
+`edit`/`delete` relation referencing the original item's native reference, with
+no fabricated target binding and no reply relation from the mutation row. Local
+deletions (`byUser=True`), `blocked` and `blockedByAdmin` rows, ID-only
+`groupChatItemsDeleted` events, and delivery-status updates stay outside the
+canonical stream. Moderation-at-creation rows (`newChatItems` carrying
+`rcvModerated` content and an `itemDeleted` `moderated` marker) stay outside
+the canonical stream through transport enforcement: the feed forwards received
+`newChatItems` rows only with `rcvMsgContent`, and a moderation marked before
+or at arrival rides `chatItemsDeleted` with a post-state row shape-identical
+to a moderation of a long-standing item, so moderated post-states stay out of
+the live deletion path by their marker too — the row-level decode cannot
+distinguish prior visibility, and moderation deletions of previously admitted
+items recover through restart history instead. Mutation rows reuse the
+created item's native ID, so processed
+mutations are retained in a revision-keyed mutation ledger — one final revision
+for deletions, and `edited:v{version_id}` for edits, keyed on the item's latest
+native `chat_item_versions` id because the client bumps `chat_items.updated_at`
+on reads and that stamp is unusable as an identity. The revision and the edit
+body resolve together from one snapshot: the worker's typed `/_get item info`
+read (active user, conversation, exact item) returns `verified` version rows,
+and the max-id row's `msgContent` is the edit body source — validated with the
+same plain-text and byte-budget rules as feed content, so a non-text version
+never decodes as `message.edited` — while the feed or history row supplies
+only identity, direction, sender metadata and policy gates; a stale row text
+can never key or decode under a fresher version. An `absent` outcome — the
+store's `chatItemNotFound` verdict, or a verified item that is now deleted or
+moderated with no version rows left — is terminal for ingress: the stale edit
+row is dropped with a warning and a diagnostic evidence counter instead of
+pinning the retry loop. An `unverified` outcome — failed read, identity mismatch, malformed version
+rows, a text-typed version without a string `text` field, a session deadline,
+or an unreadable result line on the lookup — leaves the edited row retryable, never a
+fallback to the `updatedAt` stamp; the same unverified raise during restart
+recovery defers the row without aborting startup, and the same failure in
+live ingress degrades that one edit while the native owner keeps running.
+The session reader fails an oversized or unparseable result line's in-flight
+command recoverably and keeps the worker alive; the pinned SDK's
+`/_get item info` read exposes no response-size limit or paging, so the
+lookup relies on that containment instead of a cap. The resolved version key
+and body persist in the mutation ledger before the first admission attempt
+and retire in the sealing transaction, so a failed admission — including one
+that survives a restart — retries the same revision and canonical UUID even
+when the native store has advanced the item past it; a newer edit remains a
+distinct revision recovered later. The revision seals in the
+same ledger transaction that consumes the item ID, keeping the
+created-admission ledger intact: the original `message.created` is never
+duplicated or backfilled, replays across restarts stay idempotent, and failed
+mutation admission remains retryable with the same canonical UUID. The
+created-admission ledger records only items whose `message.created` decoded
+and admitted to core — baseline-suppressed rows and codec-excluded arrivals
+(link previews, files) stay processed IDs without one. Restart
+discovery re-enters edit-shaped history rows so a new version id on an
+already-admitted item is recovered through the same comparison, and undecodable
+mutation rows (non-text edits, local-visibility deletion states) are consumed
+without fabricated events under their resolved revision.
+
 The codec captures the SDK-supplied facts that schema declares: peer-declared
 profile `displayName` and `fullName`, the shared protocol `memberId` and
 `memberRole` for group conversations, the item's `msgVerified` verdict, and the
@@ -49,16 +111,44 @@ native namespace under its `off`, `minimal`, and `safe` export modes. Explicit
 disclose `member_id` when this transport's events relay to another transport's
 metadata carrier.
 
-First use baselines retained history. Restart recovery walks every native page,
+First use baselines retained history and seals the mutation revisions the
+history already carries — the fixed `deleted` revision for deletion-shaped
+rows and the resolved `edited:v{N}` for edit-shaped rows, leaving any revision
+it cannot seal for later discovery — so the first restart does not replay the
+baseline's mutation history as unseen, and establishes the mutation ledger's
+boundary. A checkpoint that predates the ledger establishes the same boundary
+through an upgrade pass on its first start under the ledger: the revisions
+the history already carries are sealed without admission, because an empty
+mutation table is no evidence that an edit-shaped row is new, and an
+unverified lookup defers the boundary to the next restart; edits made after
+the boundary replay under their resolved revisions. Restart recovery walks every native page,
 retains page anchors rather than offline payload history, and re-reads missing
-pages oldest first. Group history order MUST NOT be treated as increasing native
+pages oldest first; every re-read page re-classifies its rows under the same
+attribution gate, so work the native controller applies between the
+scheduling read and the replay read cannot admit an actorless deletion. Plain `deleted` history rows carry no actor — a local
+hide and a remote delete are indistinguishable — so restart recovery skips
+them with a recorded evidence counter instead of fabricating `message.deleted`;
+a `moderated` history deletion recovers only when its `byGroupMember.memberId`
+differs from the conversation's own `membership.memberId` (the one
+attributable case) and the item is already in the created-admission ledger:
+the client also stores moderation-at-arrival rows whose history shape is
+indistinguishable from a later moderation of a visible item, and the ledger
+is the prior-visibility evidence a history row cannot carry — everything
+else skips and seals, and `blocked`/`blockedByAdmin` rows stay excluded. The
+live `chatItemsDeleted` (`byUser=False`) path admits plain `deleted`
+post-states; moderated post-states stay out of live ingress, and moderation
+deletions of previously admitted items recover through restart history. Group
+history order MUST NOT be treated as increasing native
 item-ID order. Core admission precedes processed-ID persistence; failure leaves
 the item retryable with the same canonical UUID. Recovered ID writes are batched
 per page. Both native state and the processed-ID ledger are required for recovery.
 
 Live buffering is bounded to 256 records and 1 MiB of serialized payload. Overflow
 MUST stop the native stream for recovery rather than overwrite evidence. Native
-history that expires or is deleted before recovery cannot be reconstructed.
+history that expires or is deleted before recovery cannot be reconstructed;
+offline remote deletions of admitted items are likewise unrecoverable from
+history, because without the live deletion event their rows are
+indistinguishable from local ones and are skipped.
 
 ## Outbound handoff
 
@@ -89,8 +179,11 @@ and keeps unknown native exception text private.
 
 Text, direct/group conversations, native store-and-forward, native replies and
 fallback threads are advertised. Attachments, edits, reactions, deletions, typing,
-read receipts, presence and puppeting are not advertised. The bridge does not
-extend a native platform's encryption guarantee across other transports.
+read receipts, presence and puppeting are not advertised. Source-side mutation
+decode changes no advertised destination capability: as a destination SimpleX
+keeps edits and deletions `unsupported`, and core's relation-target binding gate
+still suppresses unbound mutation deliveries. The bridge does not extend a
+native platform's encryption guarantee across other transports.
 
 Relay attribution prefers the peer-declared profile `displayName`, then
 `fullName`, then the local display name, then the scoped sender identity, in

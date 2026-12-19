@@ -85,6 +85,111 @@ async def quote_target_available(
     )
 
 
+async def chat_item_versions(
+    api: Any, *, user_id: int, chat_type: str, chat_id: int, item_id: int
+) -> dict[str, Any]:
+    """Read one retained item's native version rows under a typed outcome.
+
+    Version rows live in ``chat_item_versions``, not on event or history
+    rows; the lookup therefore verifies active user, conversation and exact
+    item identity before handing the rows on. ``verified`` carries those
+    rows. ``absent`` is terminal: the store reports the item missing
+    (``ChatAPIError.store_error_type == "chatItemNotFound"``) or a verified
+    exact item is now deleted or moderated with no version rows left.
+    ``unverified`` covers a failed read, every identity or shape
+    mismatch, and a malformed ``itemVersions`` field — the pinned contract
+    serializes the field as a list for every verified item (the native
+    client synthesizes one row when the store holds none), so an omitted
+    or non-list value is a malformed reply, never authoritative history —
+    so the caller can keep the triggering row retryable instead of
+    trusting a volatile ``updatedAt`` stamp.
+    """
+    from .codec import chat_channel
+
+    if chat_type not in {"group", "direct"} or any(
+        type(value) is not int or not 1 <= value <= 2**63 - 1
+        for value in (user_id, chat_id, item_id)
+    ):
+        raise ValueError("Invalid native item scope")
+    address = ("#" if chat_type == "group" else "@") + str(chat_id)
+    try:
+        response = await api.send_chat_cmd(f"/_get item info {address} {item_id}")
+    except Exception as exc:
+        # The store's typed absence verdict rides ChatAPIError; the import
+        # stays behind the availability probe so the fake boundary and
+        # offline diagnostics need no native library.
+        from .compat import HAS_SIMPLEXCHAT
+
+        if HAS_SIMPLEXCHAT:
+            from simplex_chat.core import ChatAPIError
+
+            if (
+                isinstance(exc, ChatAPIError)
+                and exc.store_error_type == "chatItemNotFound"
+            ):
+                return {"outcome": "absent"}
+        return {"outcome": "unverified"}
+    if not isinstance(response, dict) or response.get("type") != "chatItemInfo":
+        return {"outcome": "unverified"}
+    user, record, record_info = (
+        response.get("user"),
+        response.get("chatItem"),
+        response.get("chatItemInfo"),
+    )
+    if not isinstance(user, dict) or not isinstance(record, dict):
+        return {"outcome": "unverified"}
+    native_user = user.get("userId")
+    info, item = record.get("chatInfo"), record.get("chatItem")
+    if not isinstance(info, dict) or not isinstance(item, dict):
+        return {"outcome": "unverified"}
+    meta = item.get("meta")
+    if not isinstance(meta, dict) or not isinstance(record_info, dict):
+        return {"outcome": "unverified"}
+    if not (
+        type(native_user) is int
+        and native_user == user_id
+        and chat_channel(info)
+        == f"{'group' if chat_type == 'group' else 'contact'}:{chat_id}"
+        and type(meta.get("itemId")) is int
+        and meta.get("itemId") == item_id
+    ):
+        return {"outcome": "unverified"}
+    versions = record_info.get("itemVersions")
+    if not isinstance(versions, list):
+        # An omitted or non-list field is a malformed reply: treating it
+        # as absence would drop the pending edit on broken data instead
+        # of keeping it retryable.
+        return {"outcome": "unverified"}
+    if not versions:
+        # A verified exact item whose row is deleted or moderated holds no
+        # version rows: its history is terminal, never pending.
+        marker = meta.get("itemDeleted")
+        if isinstance(marker, dict) and marker.get("type") in {"deleted", "moderated"}:
+            return {"outcome": "absent"}
+        return {"outcome": "unverified"}
+    return {"outcome": "verified", "versions": versions}
+
+
+def _moderated_post_state(marked: dict[str, Any]) -> bool:
+    """Whether one deletion post-state row carries the moderated marker.
+
+    Moderation-at-arrival rides the same event: the pinned client creates
+    the item already marked when full delete is disabled (Subscriber.hs
+    applyModeration marks the freshly created row and emits the same
+    ``chatItemsDeleted`` with ``byUser=False``) and rewrites it to the
+    moderated content at creation when enabled, and a marked post-state
+    row alone cannot prove the item was visible before. The worker
+    therefore excludes moderated post-states from live deletion ingress;
+    moderation deletions of previously admitted items recover through
+    restart history instead, where the admission ledger proves prior
+    visibility.
+    """
+    item = marked.get("chatItem")
+    meta = item.get("meta") if isinstance(item, dict) else None
+    marker = meta.get("itemDeleted") if isinstance(meta, dict) else None
+    return isinstance(marker, dict) and marker.get("type") == "moderated"
+
+
 class NativeEvents:
     """Bound both native event count and serialized IPC memory."""
 
@@ -96,7 +201,41 @@ class NativeEvents:
     def feed(self, event: dict[str, Any]) -> bool:
         from .codec import chat_channel
 
-        if event.get("type") != "newChatItems":
+        kind = event.get("type")
+        if kind == "newChatItems":
+            rows, deletions = event["chatItems"], False
+        elif kind == "chatItemUpdated":
+            if event["chatItem"]["chatItem"]["meta"].get("itemEdited") is not True:
+                return False
+            rows, deletions = [event["chatItem"]], False
+        elif kind == "chatItemsDeleted":
+            # Only remote deletions (byUser=False) are source-side mutations;
+            # byUser=True rows remove a local received copy or expire a timed
+            # item. groupChatItemsDeleted carries bare IDs without rows and
+            # ChatItemsStatusesUpdated is delivery-status feedback, so
+            # neither is forwarded to canonical mutation decode.
+            if event.get("byUser") is not False:
+                return False
+            # Forward each deletion's post-state row: deletedChatItem holds
+            # the pre-deletion item (original content, no marker), while
+            # toChatItem is the item marked deleted in CIMeta. Moderated
+            # post-states stay out: the same event shape also carries
+            # moderation-at-arrival rows with no prior-visibility evidence, so
+            # their live admission would fabricate deletions of messages
+            # core never saw. byUser=False hard-deletes (full-delete
+            # contacts) remove the row entirely and have no post-state, so
+            # with no marked item left to decode those entries are dropped
+            # deliberately.
+            rows, deletions = (
+                [
+                    marked
+                    for deletion in event["chatItemDeletions"]
+                    if (marked := deletion.get("toChatItem")) is not None
+                    and not _moderated_post_state(marked)
+                ],
+                True,
+            )
+        else:
             return False
         user_id = event["user"]["userId"]
         if type(user_id) is not int:
@@ -104,16 +243,21 @@ class NativeEvents:
         if user_id != self.user_id:
             return False
         added = False
-        for record in event["chatItems"]:
+        for record in rows:
             if chat_channel(record["chatInfo"]) not in self.chats:
                 continue
             item = record["chatItem"]
-            if (
-                item["content"].get("type") != "rcvMsgContent"
+            content = item["content"]
+            if deletions:
+                # Marked-deleted rows keep their original received content;
+                # full-delete moderation rewrites it to rcvModerated.
+                if content.get("type") not in {"rcvMsgContent", "rcvModerated"}:
+                    continue
+            elif (
+                content.get("type") != "rcvMsgContent"
                 or item.get("file") is not None
+                or content["msgContent"].get("type") != "text"
             ):
-                continue
-            if item["content"]["msgContent"].get("type") != "text":
                 continue
             size = len(json.dumps(record).encode("utf-8"))
             if len(self.records) >= 256 or self.size + size > 1024 * 1024:
@@ -224,6 +368,14 @@ async def main() -> None:
                         result = connected
                     elif operation == "quote_target":
                         result = await quote_target_available(
+                            api,
+                            user_id=settings["user_id"],
+                            chat_type=args["chat_type"],
+                            chat_id=args["chat_id"],
+                            item_id=args["item_id"],
+                        )
+                    elif operation == "item_versions":
+                        result = await chat_item_versions(
                             api,
                             user_id=settings["user_id"],
                             chat_type=args["chat_type"],

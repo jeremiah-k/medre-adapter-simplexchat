@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,7 @@ from medre.core.ingress import IngressProvenance
 from medre.core.rendering.renderer import RenderingResult
 from medre.core.supervision.diagnostic_contract import COMMON_DIAGNOSTIC_KEYS
 
-from .codec import SimplexChatCodec, chat_channel
+from .codec import SimplexChatCodec, _event_timestamp, chat_channel
 from .config import SimplexChatConfig, plain_text
 from .session import SessionError, SessionUnavailable, SimplexChatSession
 from .startup_info import build_startup_info
@@ -91,6 +91,26 @@ def validate_payload(
     )
 
 
+class NativeItemVersionUnavailable(RuntimeError):
+    """A SimpleX item version lookup did not verify; the edited row stays retryable."""
+
+
+@dataclass
+class _EditResolution:
+    """A resolved edit version kept with its pending live record.
+
+    The live retry holds the feed row, not the admitted event, so the
+    resolution rides with the record until admission and the ledger seal
+    succeed: a failed admission retries the same resolved version — and
+    the same canonical UUID — instead of re-resolving against a native
+    store that may have advanced past it. An unverified lookup resolves
+    nothing and is retried whole.
+    """
+
+    version_id: int | None = None
+    version: Mapping[str, Any] | None = None
+
+
 class SimplexChatAdapter(AdapterContract):
     platform = "simplexchat"
     role = AdapterRole.HYBRID
@@ -122,6 +142,8 @@ class SimplexChatAdapter(AdapterContract):
         self._health_active = False
         self._reported_health: str | None = None
         self.admission_failures = 0
+        self.absent_edit_drops = 0
+        self.recovery_deletion_skips = 0
 
     async def start(self, ctx: AdapterContext) -> None:
         if self.session is not None:
@@ -166,6 +188,7 @@ class SimplexChatAdapter(AdapterContract):
             self.inbox = InboxLedger(
                 Path(self.config.state_dir) / "inbox.sqlite", self.codec.profile
             )
+            codec = self.codec
             inbox = self.inbox
             for channel in self.config.chats:
                 checkpoint = await load(self._stream(channel))
@@ -187,25 +210,133 @@ class SimplexChatAdapter(AdapterContract):
                 before: int | None = None
                 anchors: set[int] = set()
                 missed_pages: list[int | None] = []
+                # The mutation ledger's boundary: a first-use baseline
+                # establishes it together with the inbox; a checkpoint that
+                # predates the ledger establishes it through this start's
+                # boundary pass, so a revision the history already carried is
+                # never replayed as new merely because the table is empty.
+                establishing = not inbox.mutation_boundary(channel)
+                boundary_deferrals = 0
                 while True:
                     info, rows = await self._history(channel, before)
                     self._validate_conversation(info, channel)
-                    if initialized:
+                    if initialized and not establishing:
                         # Native history is chronological within a page, but
                         # pagination returns newest pages first. Preserve the
                         # cross-page order of recovered admissions.
-                        missed = [
-                            row
-                            for row in rows
-                            if not inbox.contains(channel, row["meta"]["itemId"])
-                        ]
+                        # Edited rows reuse the created item's ID, so the
+                        # retained-ID check alone cannot see the mutation;
+                        # their replay safety is the mutation ledger, so
+                        # every edit-shaped row re-enters the bounded replay
+                        # for that comparison. Deletion-shaped rows do not:
+                        # outside the live chatItemsDeleted stream their
+                        # actor is unknowable, so admitting them would
+                        # fabricate message.deleted for a local hide.
+                        missed = []
+                        skip_seals: list[tuple[int, str]] = []
+                        for row in rows:
+                            kind = codec.mutation_kind(row["meta"])
+                            if kind == "deleted" and not self._recoverable_moderation(
+                                inbox, channel, row["meta"], info
+                            ):
+                                self._record_history_deletion_skip(
+                                    inbox,
+                                    channel,
+                                    row["meta"]["itemId"],
+                                    skip_seals,
+                                )
+                                continue
+                            if (
+                                not inbox.contains(channel, row["meta"]["itemId"])
+                                or kind is not None
+                            ):
+                                missed.append(row)
+                        if skip_seals:
+                            # Deliberately excluded rows seal with the page
+                            # batch, not one synchronous commit per skip.
+                            inbox.mutation_admitted_many(
+                                channel, skip_seals, consume_item=False
+                            )
                         if missed:
                             missed_pages.append(before)
+                    elif initialized:
+                        # Upgrade boundary pass: this channel's baseline
+                        # predates the mutation ledger, so an empty table is
+                        # no evidence that an edit-shaped row is new. Seal the
+                        # revisions the history already carries without
+                        # admitting them, exactly like a first-use baseline;
+                        # only the deletions the attribution gate accepts
+                        # would replay, and the created-admission ledger is
+                        # empty before any admission, so none do here.
+                        skip_seals: list[tuple[int, str]] = []
+                        for row in rows:
+                            kind = codec.mutation_kind(row["meta"])
+                            if kind == "deleted" and not self._recoverable_moderation(
+                                inbox, channel, row["meta"], info
+                            ):
+                                self._record_history_deletion_skip(
+                                    inbox,
+                                    channel,
+                                    row["meta"]["itemId"],
+                                    skip_seals,
+                                )
+                                continue
+                            if kind != "edited":
+                                continue
+                            if not codec.edit_eligible(info, row):
+                                # Ineligible edit rows never trigger the
+                                # version read; they stay unsealed and the
+                                # next discovery rejects them again without
+                                # native round trips.
+                                continue
+                            try:
+                                revision = await self._baseline_revision(
+                                    channel, row["meta"]["itemId"]
+                                )
+                            except NativeItemVersionUnavailable:
+                                # The boundary must not submit what it cannot
+                                # seal: an unverified lookup defers the whole
+                                # boundary to the next restart instead of
+                                # marking the ledger established.
+                                boundary_deferrals += 1
+                                continue
+                            if revision is not None:
+                                skip_seals.append((row["meta"]["itemId"], revision))
+                        if skip_seals:
+                            inbox.mutation_admitted_many(
+                                channel, skip_seals, consume_item=False
+                            )
                     else:
                         # On first use the existing history is a baseline, not
-                        # an ingress replay. Batch its durable ID writes.
-                        inbox.admitted_many(
-                            channel, [row["meta"]["itemId"] for row in rows]
+                        # an ingress replay. Batch its durable ID writes and
+                        # seal the mutation revisions the history already
+                        # carries: the baseline records only admitted IDs
+                        # otherwise, so the first restart would replay the
+                        # entire baseline mutation history as unseen.
+                        admitted_ids: list[int] = []
+                        sealed: list[tuple[int, str]] = []
+                        for row in rows:
+                            meta = row["meta"]
+                            item_id = meta["itemId"]
+                            admitted_ids.append(item_id)
+                            kind = codec.mutation_kind(meta)
+                            if kind == "edited" and not codec.edit_eligible(info, row):
+                                # Ineligible edit rows never trigger the
+                                # version read; they stay unsealed and the
+                                # next discovery rejects them again without
+                                # native round trips.
+                                continue
+                            if kind == "deleted":
+                                sealed.append((item_id, "deleted"))
+                            elif kind == "edited":
+                                revision = await self._baseline_revision(
+                                    channel, item_id
+                                )
+                                if revision is not None:
+                                    sealed.append((item_id, revision))
+                        inbox.admitted_many(channel, admitted_ids)
+                        inbox.mutation_admitted_many(
+                            channel, sealed, consume_item=False
                         )
                     if len(rows) < 64:
                         break
@@ -223,13 +354,67 @@ class SimplexChatAdapter(AdapterContract):
                     page_info, missed = await self._history(channel, anchor)
                     self._validate_conversation(page_info, channel)
                     admitted = []
+                    created_ids: list[int] = []
+                    sealed: list[tuple[int, str]] = []
+                    # The controller can apply queued work between this read
+                    # and the discovery read that scheduled the page: every
+                    # re-read row re-classifies under the same gate, so a row
+                    # that gained a deletion marker in between can neither
+                    # admit an actorless deletion nor bypass attribution.
+                    replay_created: set[int] = set()
+                    skips: list[tuple[int, str]] = []
+                    replay_rows = []
                     for row in missed:
-                        item_id = await self._ingest(
-                            page_info, row, "recovered", checkpoint=False
-                        )
+                        kind = codec.mutation_kind(row["meta"])
+                        if kind == "deleted" and not self._recoverable_moderation(
+                            inbox, channel, row["meta"], page_info, replay_created
+                        ):
+                            self._record_history_deletion_skip(
+                                inbox,
+                                channel,
+                                row["meta"]["itemId"],
+                                skips,
+                            )
+                            continue
+                        replay_rows.append(row)
+                    if skips:
+                        inbox.mutation_admitted_many(channel, skips, consume_item=False)
+                    for row in replay_rows:
+                        try:
+                            item_id = await self._ingest(
+                                page_info,
+                                row,
+                                "recovered",
+                                checkpoint=False,
+                                seals=sealed,
+                                created_seals=created_ids,
+                            )
+                        except NativeItemVersionUnavailable:
+                            # An unverified lookup stays retryable, so the row
+                            # remains unsealed and the next restart's discovery
+                            # re-enters it. Startup must not abort on it.
+                            self.ctx.logger.warning(
+                                "simplexchat deferred the edit of item %s in %s:"
+                                " the version lookup did not verify",
+                                row["meta"]["itemId"],
+                                channel,
+                            )
+                            continue
                         if item_id is not None:
                             admitted.append(item_id)
-                    inbox.admitted_many(channel, admitted)
+                            replay_created.update(created_ids)
+                    # Completed revisions and their consumed IDs seal in one
+                    # page transaction; a crash replays the page under the
+                    # same canonical UUIDs.
+                    inbox.admitted_many(channel, admitted, created=created_ids)
+                    inbox.mutation_admitted_many(channel, sealed, consume_item=True)
+                if not initialized:
+                    # A first-use baseline is itself the mutation boundary:
+                    # the revisions it could not seal stay for later
+                    # discovery by the baseline contract.
+                    inbox.establish_mutation_boundary(channel)
+                elif establishing and not boundary_deferrals:
+                    inbox.establish_mutation_boundary(channel)
                 inbox.initialize(channel)
                 await self._checkpoint(channel)
             await session.call("start")
@@ -243,6 +428,113 @@ class SimplexChatAdapter(AdapterContract):
             await self.stop()
             self._set_state("failed")
             raise
+
+    @staticmethod
+    def _recoverable_moderation(
+        inbox: InboxLedger,
+        channel: str,
+        meta: Mapping[str, Any],
+        info: Mapping[str, Any],
+        recovered_created: set[int] | None = None,
+    ) -> bool:
+        """Whether a history moderation deletion names a remote deleter of a
+        previously visible item.
+
+        A ``moderated`` marker carries ``byGroupMember``; the deletion is
+        recoverable only when that member is not this profile's own
+        membership — the one attributable case. The marker alone is no
+        proof the item existed before moderation: the pinned client also
+        stores moderation-at-arrival rows, created already marked when
+        full delete is disabled and rewritten to the moderated content at
+        creation when it is enabled, and their history shape is
+        indistinguishable from a later moderation of a visible item. The
+        created-admission ledger is the prior-visibility evidence a
+        history row cannot carry, so the item must already be admitted
+        there: the ledger records only items whose ``message.created``
+        decoded and admitted to core, never baseline-suppressed rows or
+        codec-excluded arrivals. ``recovered_created`` carries the
+        admissions of the replay pass currently in flight, whose ledger
+        writes batch at its page end.
+        Plain, blocked and blockedByAdmin markers carry no actor, and
+        missing either side stays unattributable.
+        """
+        marker = meta.get("itemDeleted")
+        if not isinstance(marker, Mapping) or marker.get("type") != "moderated":
+            return False
+        group = info.get("groupInfo")
+        membership = group.get("membership") if isinstance(group, Mapping) else None
+        deleter = marker.get("byGroupMember")
+        if not isinstance(deleter, Mapping) or not isinstance(membership, Mapping):
+            return False
+        deleter_id = deleter.get("memberId")
+        local_id = membership.get("memberId")
+        if not (
+            isinstance(deleter_id, str)
+            and bool(deleter_id)
+            and isinstance(local_id, str)
+            and bool(local_id)
+            and deleter_id != local_id
+        ):
+            return False
+        item_id = meta.get("itemId")
+        return type(item_id) is int and (
+            inbox.created_seen(channel, item_id)
+            or (recovered_created is not None and item_id in recovered_created)
+        )
+
+    def _record_history_deletion_skip(
+        self,
+        inbox: InboxLedger,
+        channel: str,
+        item_id: int,
+        seals: list[tuple[int, str]],
+    ) -> None:
+        """Evidence-count one history deletion the filter cannot attribute.
+
+        The skip is counted immediately and sealed with its page's batch;
+        later restarts see the recorded ``deleted`` revision and stay
+        silent.
+        """
+        if inbox.mutation_seen(channel, item_id, "deleted"):
+            return
+        self.recovery_deletion_skips += 1
+        self.ctx.logger.warning(
+            "simplexchat recovery skipped the unattributable deletion of item"
+            " %s in %s",
+            item_id,
+            channel,
+        )
+        seals.append((item_id, "deleted"))
+
+    async def _baseline_revision(self, channel: str, item_id: int) -> str | None:
+        """Resolve one baseline edit row's revision without admitting it.
+
+        The baseline and the upgrade boundary suppress events, so they only
+        seal what the typed lookup resolves. An unverified lookup raises so
+        the caller can distinguish a deferral (the boundary stays open, the
+        row is never treated as new) from a terminally absent item, whose
+        None return leaves nothing left to seal.
+        """
+        try:
+            resolved = await self._latest_item_version(channel, item_id)
+        except NativeItemVersionUnavailable:
+            self.ctx.logger.warning(
+                "simplexchat baseline left the edit of item %s in %s unsealed:"
+                " the version lookup did not verify",
+                item_id,
+                channel,
+            )
+            raise
+        if resolved is None:
+            self.absent_edit_drops += 1
+            self.ctx.logger.warning(
+                "simplexchat baseline left the edit of item %s in %s unsealed:"
+                " the native item is terminally absent",
+                item_id,
+                channel,
+            )
+            return None
+        return f"edited:v{resolved[0]}"
 
     def _stream(self, channel: str) -> str:
         return f"simplexchat:{self.config.user_id}:{channel}"
@@ -334,6 +626,9 @@ class SimplexChatAdapter(AdapterContract):
         provenance: IngressProvenance,
         *,
         checkpoint: bool = True,
+        edit: _EditResolution | None = None,
+        seals: list[tuple[int, str]] | None = None,
+        created_seals: list[int] | None = None,
     ) -> int | None:
         codec = self.codec
         inbox = self.inbox
@@ -344,42 +639,215 @@ class SimplexChatAdapter(AdapterContract):
         if channel not in self.channels:
             return None
         self._validate_conversation(info, channel)
+        created = False
         meta = row.get("meta")
         item_id = meta.get("itemId") if isinstance(meta, Mapping) else None
         if type(item_id) is not int or item_id <= 0:
             raise AdapterPermanentError("Malformed SimpleX event item ID")
-        if inbox.contains(channel, item_id):
+        kind = codec.mutation_kind(meta) if isinstance(meta, Mapping) else None
+        version: Mapping[str, Any] | None = None
+        if kind == "edited":
+            if not codec.edit_eligible(info, row):
+                # Ineligible rows can never decode as message.edited, so
+                # they must not reach the version lookup: an unverified
+                # read would strand live admission behind a row no version
+                # can fix. No read, no ledger write, no event.
+                return None
+            if edit is not None and edit.version_id is not None:
+                # This record's resolution is already committed to the
+                # attempt; re-resolving could advance it past the version
+                # whose admission failed and change the canonical UUID.
+                version_id, version = edit.version_id, edit.version
+            elif (pending := inbox.pending_edit(channel, item_id)) is not None:
+                # A previous attempt resolved this edit and failed before
+                # its revision sealed: the durable resolution retries the
+                # same version — and canonical UUID — instead of advancing
+                # to a newer native revision.
+                version_id, version = pending
+                if edit is not None:
+                    edit.version_id, edit.version = version_id, version
+            else:
+                resolved = await self._latest_item_version(channel, item_id)
+                if resolved is None:
+                    # Terminal absence is final: the native item is gone or its
+                    # deleted/moderated row holds no version rows, so no retry
+                    # can ever resolve this stale edit. Drop it with evidence
+                    # instead of pinning the ingress loop on it forever.
+                    self.absent_edit_drops += 1
+                    self.ctx.logger.warning(
+                        "simplexchat dropped the edit of item %s in %s: the native"
+                        " item is terminally absent",
+                        item_id,
+                        channel,
+                    )
+                    return None
+                version_id, version = resolved
+                # The resolution commits to the record and to the durable
+                # pending row before the admission attempt: a failed
+                # admission — in this process or after a restart — retries
+                # this exact version, and only a sealed admission retires
+                # the holder.
+                if edit is not None:
+                    edit.version_id, edit.version = version_id, version
+                inbox.pending_edit_put(channel, item_id, version_id, version)
+            revision = f"edited:v{version_id}"
+        elif kind == "deleted":
+            revision = "deleted"
+        else:
+            revision = None
+        if revision is not None:
+            # Edited and deleted rows reuse the created item's ID, so their
+            # replay safety is revision-scoped in the mutation ledger, and
+            # edit revisions key on the item's monotonic native version id:
+            # read bumps of chat_items.updated_at never manufacture one.
+            if inbox.mutation_seen(channel, item_id, revision):
+                return None
+        elif inbox.contains(channel, item_id):
             return None
-        if event := codec.decode(info, row):
+        if event := codec.decode(info, row, version=version):
             await ctx.admit_inbound(event, provenance)
+            if kind is None:
+                # Created-admission evidence: only a decoded, admitted
+                # message.created proves prior visibility. Codec-excluded
+                # rows and baseline-suppressed history stay processed IDs
+                # without one, so their later moderation cannot fabricate a
+                # deletion for an item core never received.
+                if checkpoint:
+                    created = True
+                elif created_seals is not None:
+                    created_seals.append(item_id)
         # If this write fails, core admission deduplicates the stable UUID
         # on retry. No admitted ID is recorded before successful admission.
-        if checkpoint:
-            inbox.admitted(channel, item_id)
+        # A mutation both seals its revision and consumes the item ID in one
+        # transaction (retiring the edit's pending resolution with it):
+        # native IDs are monotonic per conversation, so no later row can
+        # reintroduce the original message.created for it.
+        if revision is not None:
+            if seals is None:
+                # Live ingress keeps the per-record transaction.
+                inbox.mutation_admitted(channel, item_id, revision, consume_item=True)
+            else:
+                # Recovery batches completed revisions into one page
+                # transaction; only rows whose admission succeeded join it.
+                seals.append((item_id, revision))
+        elif checkpoint:
+            inbox.admitted(channel, item_id, created=created)
         return item_id
+
+    async def _latest_item_version(
+        self, channel: str, item_id: int
+    ) -> tuple[int, Mapping[str, Any]] | None:
+        """Resolve the item's latest native ``chat_item_versions`` row.
+
+        Edit admission revisions key on this monotonic id and the edit body
+        comes from the same row, so key and body must resolve from one
+        snapshot: the worker's typed item-info read returns the verified
+        rows and the max-id row's ``msgContent`` is the only edit body
+        source, and the resolved row must carry the fields decode needs —
+        a ``msgContent`` body and a parseable ``itemVersionTs`` — or the
+        lookup refuses it: resolving a row the codec would reject would
+        seal its revision without an event and suppress a later complete
+        lookup. A well-formed non-text version is not malformed: it
+        resolves and the caller consumes it without an event. A
+        terminal-absent outcome returns None — the store reports
+        the item missing or its deleted/moderated row holds no version rows
+        — and the caller drops the edit with evidence. Every unverified
+        outcome (failed read, identity mismatch, malformed rows) raises and
+        leaves the edited row retryable — never a stamp fallback, never a
+        silent drop.
+        """
+        kind, number = self.config.destination(channel)
+        session = self.session
+        if session is None:
+            raise SessionError("SimpleX session is unavailable")
+        try:
+            result = await session.call(
+                "item_versions", chat_type=kind, chat_id=number, item_id=item_id
+            )
+        except SessionError as exc:
+            # A session deadline or an unreadable result line on this lookup
+            # is recoverable in both ingress paths: no verified answer was
+            # produced, so the edit stays retryable — deferred at startup,
+            # degraded in live ingress — instead of aborting startup or
+            # stopping the native owner. Restart discovery recovers it.
+            raise NativeItemVersionUnavailable(
+                "SimpleX item version lookup failed inside the session"
+            ) from exc
+        if not isinstance(result, Mapping):
+            raise NativeItemVersionUnavailable(
+                "SimpleX item version lookup reply was malformed"
+            )
+        outcome = result.get("outcome")
+        if outcome == "absent":
+            return None
+        if outcome != "verified":
+            raise NativeItemVersionUnavailable(
+                "SimpleX item version lookup did not verify the item"
+            )
+        rows = result.get("versions")
+        if not isinstance(rows, list) or not rows:
+            raise NativeItemVersionUnavailable(
+                "SimpleX item version rows lack usable version ids"
+            )
+        latest: tuple[int, Mapping[str, Any]] | None = None
+        for row in rows:
+            version_id = (
+                row.get("chatItemVersionId") if isinstance(row, Mapping) else None
+            )
+            if type(version_id) is not int or not 1 <= version_id <= 2**63 - 1:
+                raise NativeItemVersionUnavailable(
+                    "SimpleX item version rows lack usable version ids"
+                )
+            if latest is None or version_id > latest[0]:
+                latest = (version_id, row)
+        version_id, row = latest
+        content = row.get("msgContent")
+        if (
+            not isinstance(content, Mapping)
+            or _event_timestamp(row.get("itemVersionTs")) is None
+            or (
+                content.get("type") == "text"
+                and not isinstance(content.get("text"), str)
+            )
+        ):
+            # A text-typed version without a string text field is the row
+            # shape the codec would reject: resolving and sealing it would
+            # suppress the later complete lookup of the same version. A
+            # well-formed non-text version stays usable and consumes the
+            # edit without an event.
+            raise NativeItemVersionUnavailable(
+                "SimpleX item version rows lack usable version bodies"
+            )
+        return version_id, row
 
     async def _run(self) -> None:
         epoch = self._health_epoch
         session = self.session
         if session is None:
             raise SessionError("SimpleX session is unavailable")
-        pending: list[Any] = []
+        pending: list[tuple[Any, _EditResolution]] = []
         while True:
             session.wake.clear()
             try:
                 if not pending:
-                    pending = await session.call("events")
-                    if not isinstance(pending, list):
+                    records = await session.call("events")
+                    if not isinstance(records, list):
                         raise AdapterPermanentError("Malformed SimpleX event batch")
+                    # Every record carries its own resolution holder, so a
+                    # retried record reuses its resolved edit while later
+                    # edits resolve as separate revisions.
+                    pending = [(record, _EditResolution()) for record in records]
                 while pending:
-                    record = pending[0]
+                    record, edit = pending[0]
                     if (
                         not isinstance(record, Mapping)
                         or not isinstance(record.get("chatInfo"), Mapping)
                         or not isinstance(record.get("chatItem"), Mapping)
                     ):
                         raise AdapterPermanentError("Malformed SimpleX event record")
-                    await self._ingest(record["chatInfo"], record["chatItem"], "live")
+                    await self._ingest(
+                        record["chatInfo"], record["chatItem"], "live", edit=edit
+                    )
                     pending.pop(0)
                 self._set_state("healthy", epoch=epoch)
             except (SessionError, AdapterPermanentError):
@@ -602,4 +1070,6 @@ class SimplexChatAdapter(AdapterContract):
             "peer_reachability": "not_inferred",
             "configured_conversations": len(self.config.chats),
             "admission_failures": self.admission_failures,
+            "absent_edit_drops": self.absent_edit_drops,
+            "recovery_deletion_skips": self.recovery_deletion_skips,
         }

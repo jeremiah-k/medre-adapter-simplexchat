@@ -30,6 +30,22 @@ def _display_name(value: object) -> str | None:
     return None
 
 
+def _event_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return None
+        # The UTC normalization itself can leave the datetime range (for
+        # example year 1 with a positive offset), so it shares the guard:
+        # an out-of-range stamp is rejected, never raised into the live
+        # loop where it would strand the pending record.
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
 _MSG_VERIFIED_SIGNATURE: dict[str, bool | None] = {
     "verified": True,
     "sig_missing": False,
@@ -78,6 +94,69 @@ class SimplexChatCodec:
     def reference(self, channel: str, item_id: int) -> str:
         return f"{self.profile}:user:{self.config.user_id}:{channel}:item:{item_id}"
 
+    def mutation_kind(self, meta: Mapping[str, Any]) -> str | None:
+        """Classify one native row's source-side mutation vocabulary.
+
+        Deleted rows finalize under the fixed ``deleted`` revision; edited
+        rows carry no admission revision of their own — the owner resolves
+        the item's monotonic native version id through the item-info lookup
+        because ``chat_items.updated_at`` is volatile (the native client
+        bumps it on reads). Rows without a mutation marker return ``None``.
+        """
+        if not isinstance(meta, Mapping):
+            return None
+        if isinstance(meta.get("itemDeleted"), Mapping):
+            return "deleted"
+        if meta.get("itemEdited") is True:
+            return "edited"
+        return None
+
+    def edit_eligible(self, info: Mapping[str, Any], item: Mapping[str, Any]) -> bool:
+        """Version-independent edited-row gates, kept in step with decode.
+
+        An edited row whose identity, direction or visibility fails these
+        gates can never decode as ``message.edited``. Callers must apply
+        them before the item-version lookup: the lookup is a native round
+        trip whose unverified outcome would otherwise strand live
+        admission behind a row that no version row can fix. Decode
+        consults the same gates so the two cannot disagree.
+        """
+        if not isinstance(info, Mapping) or not isinstance(item, Mapping):
+            return False
+        if chat_channel(info) not in self.config.chats:
+            return False
+        content, meta, direction = (
+            _mapping(item.get("content")),
+            _mapping(item.get("meta")),
+            _mapping(item.get("chatDir")),
+        )
+        item_id = meta.get("itemId")
+        if type(item_id) is not int or not 1 <= item_id <= 2**63 - 1:
+            return False
+        if self.mutation_kind(meta) != "edited":
+            return False
+        if (
+            content.get("type") != "rcvMsgContent"
+            or meta.get("itemLive") is True
+            or item.get("file") is not None
+        ):
+            return False
+        if info.get("type") == "group":
+            scope = _mapping(info.get("groupChatScope"))
+            if scope and scope.get("type") != "main":
+                return False
+            member = _mapping(direction.get("groupMember"))
+            sender_id = member.get("groupMemberId")
+            return (
+                direction.get("type") == "groupRcv"
+                and type(sender_id) is int
+                and sender_id > 0
+                and member.get("blockedByAdmin") is False
+                and _mapping(member.get("memberSettings")).get("showMessages")
+                is not False
+            )
+        return direction.get("type") == "directRcv"
+
     def quote_item_id(self, channel: str, native_ref: str) -> int | None:
         """Parse one current-profile, current-user, current-chat native reference.
 
@@ -94,7 +173,11 @@ class SimplexChatCodec:
         return item_id if item_id <= 2**63 - 1 else None
 
     def decode(
-        self, info: Mapping[str, Any], item: Mapping[str, Any]
+        self,
+        info: Mapping[str, Any],
+        item: Mapping[str, Any],
+        *,
+        version: Mapping[str, Any] | None = None,
     ) -> CanonicalEvent | None:
         if not isinstance(info, Mapping) or not isinstance(item, Mapping):
             return None
@@ -108,19 +191,63 @@ class SimplexChatCodec:
         )
         message = _mapping(content.get("msgContent"))
         item_id = meta.get("itemId")
-        if (
-            content.get("type") != "rcvMsgContent"
-            or message.get("type") != "text"
-            or type(item_id) is not int
-            or not 1 <= item_id <= 2**63 - 1
-            or meta.get("itemEdited") is not False
-            or meta.get("itemDeleted") is not None
-            or meta.get("itemLive") is True
-            or item.get("file") is not None
-        ):
+        if type(item_id) is not int or not 1 <= item_id <= 2**63 - 1:
             return None
-        text = message.get("text")
-        if (
+        kind = self.mutation_kind(meta)
+        deleted = kind == "deleted"
+        timestamp_source: object = meta.get("itemTs")
+        if kind is None:
+            if (
+                content.get("type") != "rcvMsgContent"
+                or message.get("type") != "text"
+                or meta.get("itemEdited") is not False
+                or meta.get("itemDeleted") is not None
+                or meta.get("itemLive") is True
+                or item.get("file") is not None
+            ):
+                return None
+            event_kind = "message.created"
+        elif deleted:
+            # Source-side deletion vocabulary only: blocked/blockedByAdmin
+            # rows change this profile's local visibility, not the source.
+            # A marked-deleted row keeps its original received content;
+            # full-delete moderation rewrites it to rcvModerated.
+            if (
+                content.get("type") not in {"rcvMsgContent", "rcvModerated"}
+                or meta.get("itemLive") is True
+                or item.get("file") is not None
+                or meta["itemDeleted"].get("type") not in {"deleted", "moderated"}
+            ):
+                return None
+            event_kind, suffix = "message.deleted", ":deleted"
+            timestamp_source = meta["itemDeleted"].get("deletedTs") or meta.get(
+                "updatedAt"
+            )
+        else:
+            # The feed or history row supplies only identity, direction,
+            # sender metadata and policy gates; the edit body comes from the
+            # resolved version row's msgContent, so a stale row text can
+            # never decode under a fresher version and a non-text version
+            # never decodes as message.edited.
+            if not self.edit_eligible(info, item) or not isinstance(version, Mapping):
+                return None
+            version_content = _mapping(version.get("msgContent"))
+            version_id = version.get("chatItemVersionId")
+            if (
+                version_content.get("type") != "text"
+                or type(version_id) is not int
+                or not 1 <= version_id <= 2**63 - 1
+            ):
+                return None
+            event_kind = "message.edited"
+            suffix = f":edited:v{version_id}"
+            timestamp_source = version.get("itemVersionTs")
+        text = (
+            version_content.get("text")
+            if event_kind == "message.edited"
+            else message.get("text")
+        )
+        if event_kind != "message.deleted" and (
             not plain_text(text)
             or not text.strip()
             or len(text.encode()) > self.config.max_text_bytes
@@ -154,33 +281,42 @@ class SimplexChatCodec:
             member_profile = _mapping(contact.get("profile"))
             member_id = None
             member_role = None
-        try:
-            timestamp = datetime.fromisoformat(meta["itemTs"].replace("Z", "+00:00"))
-            if timestamp.tzinfo is None:
-                return None
-            timestamp = timestamp.astimezone(timezone.utc)
-        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        timestamp = _event_timestamp(timestamp_source)
+        if timestamp is None:
             return None
         reference = self.reference(channel, item_id)
-        quote = item.get("quotedItem")
-        relations: tuple[EventRelation, ...] = ()
-        if (
-            isinstance(quote, Mapping)
-            and type(quote.get("itemId")) is int
-            and quote["itemId"] > 0
-        ):
-            quoted_text = _mapping(quote.get("content")).get("text")
+        if event_kind == "message.created":
+            mutation_reference = reference
+            quote = item.get("quotedItem")
+            relations: tuple[EventRelation, ...] = ()
+            if (
+                isinstance(quote, Mapping)
+                and type(quote.get("itemId")) is int
+                and quote["itemId"] > 0
+            ):
+                quoted_text = _mapping(quote.get("content")).get("text")
+                relations = (
+                    EventRelation(
+                        "reply",
+                        None,
+                        NativeRef(
+                            self.config.adapter_id,
+                            channel,
+                            self.reference(channel, quote["itemId"]),
+                        ),
+                        None,
+                        quoted_text if plain_text(quoted_text) else None,
+                    ),
+                )
+        else:
+            mutation_reference = reference + suffix
             relations = (
                 EventRelation(
-                    "reply",
+                    "edit" if event_kind == "message.edited" else "delete",
                     None,
-                    NativeRef(
-                        self.config.adapter_id,
-                        channel,
-                        self.reference(channel, quote["itemId"]),
-                    ),
+                    NativeRef(self.config.adapter_id, channel, reference),
                     None,
-                    quoted_text if plain_text(quoted_text) else None,
+                    None,
                 ),
             )
         label = _display_name(label) or sender
@@ -224,9 +360,12 @@ class SimplexChatCodec:
             native["public_facts"] = public_facts
         return CanonicalEvent(
             event_id=str(
-                uuid5(NAMESPACE_URL, f"medre:{self.config.adapter_id}:{reference}")
+                uuid5(
+                    NAMESPACE_URL,
+                    f"medre:{self.config.adapter_id}:{mutation_reference}",
+                )
             ),
-            event_kind="message.created",
+            event_kind=event_kind,
             schema_version=1,
             timestamp=timestamp,
             source_adapter=self.config.adapter_id,
@@ -235,8 +374,10 @@ class SimplexChatCodec:
             parent_event_id=None,
             lineage=(),
             relations=relations,
-            payload={"body": text},
-            source_native_ref=NativeRef(self.config.adapter_id, channel, reference),
+            payload={} if event_kind == "message.deleted" else {"body": text},
+            source_native_ref=NativeRef(
+                self.config.adapter_id, channel, mutation_reference
+            ),
             metadata=EventMetadata(
                 transport=TransportMetadata(
                     protocol="simplexchat",

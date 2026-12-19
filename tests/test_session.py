@@ -32,6 +32,21 @@ class ChatApi:
             cls.uid = 1
         return cls()
     async def send_chat_cmd(self, command):
+        if "item info" in command:
+            # An item whose version list exceeds the session reader's
+            # line limit: the response line cannot survive the pipe.
+            return {
+                "type": "chatItemInfo",
+                "user": {"userId": 1},
+                "chatItem": {
+                    "chatInfo": {"type": "group", "groupInfo": {"groupId": 1}},
+                    "chatItem": {
+                        "meta": {"itemId": 5},
+                        "content": {"type": "rcvMsgContent"},
+                    },
+                },
+                "chatItemInfo": {"itemVersions": [{"pad": "x" * (5 * 1024 * 1024)}]},
+            }
         return {"type": "chatStarted" if "start" in command else "chatStopped"}
     async def api_get_active_user(self):
         return {'userId': self.uid}
@@ -57,6 +72,30 @@ async def test_command_deadline_reaps_process_and_releases_lease(config, stub_sd
         await session.call("groups")
     assert process.returncode is not None
     ProfileLease(config.database_prefix).close()
+    await session.stop()
+
+
+async def test_oversized_result_line_fails_the_call_and_keeps_the_session(
+    config, stub_sdk
+):
+    """A result line past the reader limit fails one call, not the session.
+
+    The session reader discards the oversized line, fails the in-flight
+    command recoverably, and keeps reading: the worker survives and later
+    commands still work. No response-size cap or paging exists in the
+    pinned SDK's ``/_get item info`` surface, so the reader containment
+    is the boundary.
+    """
+    session = SimplexChatSession(config)
+    await session.start()
+    process = session.process
+    with pytest.raises(SessionError, match="unreadable"):
+        await session.call("item_versions", chat_type="group", chat_id=1, item_id=5)
+    assert process.returncode is None
+    assert not session.failed
+    # The surviving reader still serves the session's later commands.
+    await session.call("start")
+    assert process.returncode is None
     await session.stop()
 
 

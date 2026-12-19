@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import sys
 from pathlib import Path
+from typing import Any, Mapping
 from uuid import uuid4
 
 from medre.core.events.delivery import DeliveryAttemptProvenance
@@ -200,6 +201,37 @@ class InboxLedger:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS baselines (profile TEXT, channel TEXT, PRIMARY KEY(profile, channel))"
         )
+        # Mutations reuse the native item id, so they cannot share the
+        # created-admission key: the revision column keeps replayed edits and
+        # deletions idempotent without ever duplicating or backfilling the
+        # original message.created row.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS mutations (profile TEXT, channel TEXT, item INTEGER, revision TEXT, PRIMARY KEY(profile, channel, item, revision))"
+        )
+        # Prior-visibility evidence for moderation recovery: only items
+        # whose message.created decoded and admitted to core enter this
+        # ledger. Baseline-suppressed rows and codec-excluded rows (link
+        # previews, files) stay processed IDs without one, so a later
+        # moderation cannot fabricate a deletion for an item core never
+        # received.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS created (profile TEXT, channel TEXT, item INTEGER, PRIMARY KEY(profile, channel, item))"
+        )
+        # The edit resolution of a failed admission attempt: version key
+        # and body persist before the first admission attempt so a restart
+        # retries the same revision — and canonical UUID — instead of
+        # re-resolving against a native store that advanced past it.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS pending_edits (profile TEXT, channel TEXT, item INTEGER, version_id INTEGER, version TEXT, PRIMARY KEY(profile, channel, item))"
+        )
+        # Marks that the mutation ledger's boundary is established: the
+        # revisions the history carried at baseline (first use) or at an
+        # upgrade of a pre-mutation checkpoint are sealed, not new. A
+        # ledger that predates the marker replays its edit-shaped rows
+        # into the upgrade boundary pass instead.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS mutation_boundaries (profile TEXT, channel TEXT, PRIMARY KEY(profile, channel))"
+        )
         self.profile = profile
 
     def contains(self, channel: str, item: int) -> bool:
@@ -211,20 +243,163 @@ class InboxLedger:
             is not None
         )
 
-    def admitted(self, channel: str, item: int) -> None:
+    def created_seen(self, channel: str, item: int) -> bool:
+        """Whether core admitted this item's original ``message.created``."""
+        return (
+            self.db.execute(
+                "SELECT 1 FROM created WHERE profile=? AND channel=? AND item=?",
+                (self.profile, channel, item),
+            ).fetchone()
+            is not None
+        )
+
+    def admitted(self, channel: str, item: int, *, created: bool = False) -> None:
+        """Record one processed ID, plus its created admission when it admits."""
         with self.db:
             self.db.execute(
                 "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
                 (self.profile, channel, item),
             )
+            if created:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO created VALUES (?,?,?)",
+                    (self.profile, channel, item),
+                )
 
-    def admitted_many(self, channel: str, items: list[int]) -> None:
-        """Commit one baseline page atomically rather than fsync per item."""
+    def admitted_many(
+        self, channel: str, items: list[int], *, created: list[int] | None = None
+    ) -> None:
+        """Commit one baseline or replay page atomically, not fsync per item.
+
+        Recovered ``message.created`` admissions join the same page
+        transaction through ``created`` so the created-admission ledger
+        never trails the processed-ID write it belongs to.
+        """
         with self.db:
             self.db.executemany(
                 "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
                 ((self.profile, channel, item) for item in items),
             )
+            if created:
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO created VALUES (?,?,?)",
+                    ((self.profile, channel, item) for item in created),
+                )
+
+    def mutation_seen(self, channel: str, item: int, revision: str) -> bool:
+        return (
+            self.db.execute(
+                "SELECT 1 FROM mutations WHERE profile=? AND channel=? AND item=? AND revision=?",
+                (self.profile, channel, item, revision),
+            ).fetchone()
+            is not None
+        )
+
+    def pending_edit(self, channel: str, item: int) -> tuple[int, dict] | None:
+        """The resolution persisted before a still-unsealed admission attempt."""
+        row = self.db.execute(
+            "SELECT version_id, version FROM pending_edits WHERE profile=? AND channel=? AND item=?",
+            (self.profile, channel, item),
+        ).fetchone()
+        if row is None:
+            return None
+        return row[0], json.loads(row[1])
+
+    def pending_edit_put(
+        self, channel: str, item: int, version_id: int, version: Mapping[str, Any]
+    ) -> None:
+        """Persist one resolved edit revision ahead of its admission attempt.
+
+        A failed admission, a crash, or a later restart retries this exact
+        version — and therefore the same canonical UUID — even when the
+        native store has since advanced the item past it.
+        """
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO pending_edits VALUES (?,?,?,?,?)",
+                (
+                    self.profile,
+                    channel,
+                    item,
+                    version_id,
+                    json.dumps(version, sort_keys=True),
+                ),
+            )
+
+    def _resolve_pending(self, channel: str, items: list[int]) -> None:
+        self.db.executemany(
+            "DELETE FROM pending_edits WHERE profile=? AND channel=? AND item=?",
+            ((self.profile, channel, item) for item in items),
+        )
+
+    def mutation_boundary(self, channel: str) -> bool:
+        """Whether the mutation ledger's upgrade boundary is established."""
+        return (
+            self.db.execute(
+                "SELECT 1 FROM mutation_boundaries WHERE profile=? AND channel=?",
+                (self.profile, channel),
+            ).fetchone()
+            is not None
+        )
+
+    def establish_mutation_boundary(self, channel: str) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO mutation_boundaries VALUES (?,?)",
+                (self.profile, channel),
+            )
+
+    def mutation_admitted(
+        self, channel: str, item: int, revision: str, *, consume_item: bool
+    ) -> None:
+        """Seal one revision and consume the item ID in a single commit.
+
+        Splitting the writes lets a crash land the revision while leaving
+        the item unconsumed; the replay guard would then drop the mutation
+        event before core admission ever saw it. Consuming the item ID
+        retires the edit's pending resolution in the same transaction: an
+        admitted mutation seals, and a sealed mutation never retries.
+        """
+        with self.db:
+            self.db.execute(
+                "INSERT OR IGNORE INTO mutations VALUES (?,?,?,?)",
+                (self.profile, channel, item, revision),
+            )
+            if consume_item:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
+                    (self.profile, channel, item),
+                )
+                self._resolve_pending(channel, [item])
+
+    def mutation_admitted_many(
+        self, channel: str, revisions: list[tuple[int, str]], *, consume_item: bool
+    ) -> None:
+        """Seal one history page's completed revisions in one commit.
+
+        Recovery batches like ``admitted_many``: the ledger runs with
+        ``synchronous=FULL``, so a page of mutations must not pay one
+        synchronous commit per row. A crash lands none of the page's
+        seals, and replay re-admits their events under the same canonical
+        UUIDs before resealing. Live ingress keeps the per-record
+        transaction of ``mutation_admitted``.
+        """
+        if not revisions:
+            return
+        with self.db:
+            self.db.executemany(
+                "INSERT OR IGNORE INTO mutations VALUES (?,?,?,?)",
+                (
+                    (self.profile, channel, item, revision)
+                    for item, revision in revisions
+                ),
+            )
+            if consume_item:
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
+                    ((self.profile, channel, item) for item, _ in revisions),
+                )
+                self._resolve_pending(channel, [item for item, _ in revisions])
 
     def initialized(self, channel: str) -> bool:
         return (
