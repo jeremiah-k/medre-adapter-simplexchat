@@ -66,7 +66,8 @@ store's `chatItemNotFound` verdict, or a verified item that is now deleted or
 moderated with no version rows left — is terminal for ingress: the stale edit
 row is dropped with a warning and a diagnostic evidence counter instead of
 pinning the retry loop. An `unverified` outcome — failed read, identity mismatch, malformed version
-rows, a text-typed version without a string `text` field, a session deadline,
+rows, a version body without a string `type` discriminator, a text-typed
+version without a string `text` field, a session deadline,
 or an unreadable result line on the lookup — leaves the edited row retryable, never a
 fallback to the `updatedAt` stamp; the same unverified raise during restart
 recovery defers the row without aborting startup, and the same failure in
@@ -125,11 +126,22 @@ through an upgrade pass on its first start under the ledger: the revisions
 the history already carries are sealed without admission, because an empty
 mutation table is no evidence that an edit-shaped row is new, and an
 unverified lookup defers the boundary to the next restart; edits made after
-the boundary replay under their resolved revisions. Restart recovery walks every native page,
+the boundary replay under their resolved revisions. A created row the
+retained-ID ledger never admitted is new input even under that pass — the
+old deployment recorded everything it scanned — so the pass schedules its
+page and the establishing replay admits it through the batch with its
+created evidence while the page's mutations stay sealed boundary state. Restart recovery walks every native page,
 retains page anchors rather than offline payload history, and re-reads missing
 pages oldest first; every re-read page re-classifies its rows under the same
 attribution gate, so work the native controller applies between the
-scheduling read and the replay read cannot admit an actorless deletion. Plain `deleted` history rows carry no actor — a local
+scheduling read and the replay read cannot admit an actorless deletion. A
+`before` anchor the store no longer holds — a hard deletion removed the
+anchor row between two reads — answers with a typed missing-anchor outcome
+that carries the newest page, and the replay re-derives its walk from that
+page with retained-ID and revision dedup, bounded at the first page the
+discovery pass would not have scheduled; deeper rows re-enter the next
+restart's discovery under freshly derived anchors instead of aborting
+startup. Plain `deleted` history rows carry no actor — a local
 hide and a remote delete are indistinguishable — so restart recovery skips
 them with a recorded evidence counter instead of fabricating `message.deleted`;
 a `moderated` history deletion recovers only when its `byGroupMember.memberId`
