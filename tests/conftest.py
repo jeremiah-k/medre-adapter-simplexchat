@@ -27,7 +27,12 @@ def info():
 
 def item(number=20, **updates):
     return {
-        "meta": {"itemId": number, "itemTs": NOW.isoformat(), "itemEdited": False},
+        "meta": {
+            "itemId": number,
+            "itemTs": NOW.isoformat(),
+            "itemEdited": False,
+            "createdAt": NOW.isoformat(),
+        },
         "chatDir": {
             "type": "groupRcv",
             "groupMember": {
@@ -86,11 +91,15 @@ def version(number=41, text="Edited body", **updates):
 
 
 def baseline_version(row):
+    # The native client derives the item's baseline version from the row
+    # itself: the version stamp is the item's own itemTs and createdAt is
+    # CIMeta's, mirroring the pinned client's mkItemVersion — never the
+    # volatile updatedAt that reads and edits bump.
     return {
         "chatItemVersionId": row["meta"]["itemId"],
         "msgContent": row["content"].get("msgContent"),
-        "itemVersionTs": row["meta"].get("updatedAt", NOW.isoformat()),
-        "createdAt": NOW.isoformat(),
+        "itemVersionTs": row["meta"]["itemTs"],
+        "createdAt": row["meta"]["createdAt"],
     }
 
 
