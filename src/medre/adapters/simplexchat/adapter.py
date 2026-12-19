@@ -144,6 +144,7 @@ class SimplexChatAdapter(AdapterContract):
         self.admission_failures = 0
         self.absent_edit_drops = 0
         self.recovery_deletion_skips = 0
+        self.pending_edit_drops = 0
 
     async def start(self, ctx: AdapterContext) -> None:
         if self.session is not None:
@@ -289,6 +290,20 @@ class SimplexChatAdapter(AdapterContract):
                                 # next discovery rejects them again without
                                 # native round trips.
                                 continue
+                            if (
+                                inbox.pending_edit(channel, row["meta"]["itemId"])
+                                is not None
+                            ):
+                                # Pending admissions take precedence over
+                                # boundary sealing: sealing the stored
+                                # revision would strand the durable
+                                # resolution at the replay's revision guard
+                                # forever. The item stays unsealed here and
+                                # its row re-enters discovery once the
+                                # boundary closes, where the pending
+                                # resolution admits before any newer
+                                # revision.
+                                continue
                             try:
                                 revision = await self._baseline_revision(
                                     channel, row["meta"]["itemId"]
@@ -364,6 +379,7 @@ class SimplexChatAdapter(AdapterContract):
                     replay_created: set[int] = set()
                     skips: list[tuple[int, str]] = []
                     replay_rows = []
+                    sealed_pending: list[tuple[int, Mapping[str, Any]]] = []
                     for row in missed:
                         kind = codec.mutation_kind(row["meta"])
                         if kind == "deleted" and not self._recoverable_moderation(
@@ -380,6 +396,11 @@ class SimplexChatAdapter(AdapterContract):
                     if skips:
                         inbox.mutation_admitted_many(channel, skips, consume_item=False)
                     for row in replay_rows:
+                        had_pending = (
+                            codec.mutation_kind(row["meta"]) == "edited"
+                            and inbox.pending_edit(channel, row["meta"]["itemId"])
+                            is not None
+                        )
                         try:
                             item_id = await self._ingest(
                                 page_info,
@@ -403,11 +424,35 @@ class SimplexChatAdapter(AdapterContract):
                         if item_id is not None:
                             admitted.append(item_id)
                             replay_created.update(created_ids)
+                            if had_pending:
+                                sealed_pending.append((item_id, row))
                     # Completed revisions and their consumed IDs seal in one
                     # page transaction; a crash replays the page under the
                     # same canonical UUIDs.
                     inbox.admitted_many(channel, admitted, created=created_ids)
                     inbox.mutation_admitted_many(channel, sealed, consume_item=True)
+                    # The page's seal retired the pending rows it admitted: a
+                    # newer unsealed native revision must not wait for the
+                    # next restart, so each just-sealed item re-resolves once
+                    # here and admits under the per-record transaction like
+                    # live ingress. An unverified lookup stays retryable
+                    # through the next restart's discovery.
+                    for pending_item, pending_row in sealed_pending:
+                        try:
+                            await self._ingest(
+                                page_info,
+                                pending_row,
+                                "recovered",
+                                checkpoint=False,
+                            )
+                        except NativeItemVersionUnavailable:
+                            self.ctx.logger.warning(
+                                "simplexchat deferred the edit of item %s in %s:"
+                                " the version lookup did not verify",
+                                pending_item,
+                                channel,
+                            )
+                            continue
                 if not initialized:
                     # A first-use baseline is itself the mutation boundary:
                     # the revisions it could not seal stay for later
@@ -495,6 +540,7 @@ class SimplexChatAdapter(AdapterContract):
         later restarts see the recorded ``deleted`` revision and stay
         silent.
         """
+        self._drop_pending_edit_on_deletion(inbox, channel, item_id)
         if inbox.mutation_seen(channel, item_id, "deleted"):
             return
         self.recovery_deletion_skips += 1
@@ -505,6 +551,28 @@ class SimplexChatAdapter(AdapterContract):
             channel,
         )
         seals.append((item_id, "deleted"))
+
+    def _drop_pending_edit_on_deletion(
+        self, inbox: InboxLedger, channel: str, item_id: int
+    ) -> None:
+        """Retire one deletion-shaped row's pending edit with evidence.
+
+        A deletion-shaped row ends the item's unadmitted pending edit:
+        admitted and unattributable deletions alike retire it, so no row
+        survives to retry an edit body the deleted item can no longer
+        carry. The drop is counted, surfaced in diagnostics and logged,
+        never silent.
+        """
+        if inbox.pending_edit(channel, item_id) is None:
+            return
+        inbox.pending_edit_clear(channel, item_id)
+        self.pending_edit_drops += 1
+        self.ctx.logger.warning(
+            "simplexchat dropped the pending edit of item %s in %s:"
+            " the item's row is deletion-shaped",
+            item_id,
+            channel,
+        )
 
     async def _baseline_revision(self, channel: str, item_id: int) -> str | None:
         """Resolve one baseline edit row's revision without admitting it.
@@ -658,40 +726,64 @@ class SimplexChatAdapter(AdapterContract):
                 # attempt; re-resolving could advance it past the version
                 # whose admission failed and change the canonical UUID.
                 version_id, version = edit.version_id, edit.version
-            elif (pending := inbox.pending_edit(channel, item_id)) is not None:
-                # A previous attempt resolved this edit and failed before
-                # its revision sealed: the durable resolution retries the
-                # same version — and canonical UUID — instead of advancing
-                # to a newer native revision.
-                version_id, version = pending
-                if edit is not None:
-                    edit.version_id, edit.version = version_id, version
             else:
-                resolved = await self._latest_item_version(channel, item_id)
-                if resolved is None:
-                    # Terminal absence is final: the native item is gone or its
-                    # deleted/moderated row holds no version rows, so no retry
-                    # can ever resolve this stale edit. Drop it with evidence
-                    # instead of pinning the ingress loop on it forever.
-                    self.absent_edit_drops += 1
-                    self.ctx.logger.warning(
-                        "simplexchat dropped the edit of item %s in %s: the native"
-                        " item is terminally absent",
-                        item_id,
-                        channel,
-                    )
-                    return None
-                version_id, version = resolved
-                # The resolution commits to the record and to the durable
-                # pending row before the admission attempt: a failed
-                # admission — in this process or after a restart — retries
-                # this exact version, and only a sealed admission retires
-                # the holder.
-                if edit is not None:
-                    edit.version_id, edit.version = version_id, version
-                inbox.pending_edit_put(channel, item_id, version_id, version)
+                pending = inbox.pending_edit(channel, item_id)
+                if pending is not None and inbox.mutation_seen(
+                    channel, item_id, f"edited:v{pending[0]}"
+                ):
+                    # The stored revision sealed elsewhere, so the row is
+                    # stale: an attempt under it drops at the revision
+                    # guard forever, restart included. Drop the row and
+                    # resolve the native store afresh — a newer unsealed
+                    # revision still admits.
+                    inbox.pending_edit_clear(channel, item_id)
+                    pending = None
+                if pending is not None:
+                    # A previous attempt resolved this edit and failed
+                    # before its revision sealed: the durable resolution
+                    # retries the same version — and canonical UUID —
+                    # instead of advancing to a newer native revision.
+                    version_id, version = pending
+                    if edit is not None:
+                        edit.version_id, edit.version = version_id, version
+                else:
+                    resolved = await self._latest_item_version(channel, item_id)
+                    if resolved is None:
+                        # Terminal absence is final: the native item is gone or its
+                        # deleted/moderated row holds no version rows, so no retry
+                        # can ever resolve this stale edit. Drop it with evidence
+                        # instead of pinning the ingress loop on it forever.
+                        self.absent_edit_drops += 1
+                        self.ctx.logger.warning(
+                            "simplexchat dropped the edit of item %s in %s: the native"
+                            " item is terminally absent",
+                            item_id,
+                            channel,
+                        )
+                        return None
+                    version_id, version = resolved
+                    # A sealed revision never persists a pending row: the
+                    # replay that follows it stays a silent no-op instead of
+                    # leaving a poisoned row the next attempt drops at.
+                    if inbox.mutation_seen(channel, item_id, f"edited:v{version_id}"):
+                        return None
+                    # The resolution commits durably before it reaches the
+                    # record: a failed put retries the whole resolution
+                    # with nothing committed and no admission attempted,
+                    # and once the put lands, a failed admission — in this
+                    # process or after a restart — retries this exact
+                    # version, and only a sealed admission retires the
+                    # holder.
+                    inbox.pending_edit_put(channel, item_id, version_id, version)
+                    if edit is not None:
+                        edit.version_id, edit.version = version_id, version
             revision = f"edited:v{version_id}"
         elif kind == "deleted":
+            # A deletion-shaped row retires the item's pending edit with
+            # evidence, whether this row admits (a recovered moderation, a
+            # live remote deletion) or skips sealing: the unadmitted edit
+            # body is lost to the deletion either way, never stranded.
+            self._drop_pending_edit_on_deletion(inbox, channel, item_id)
             revision = "deleted"
         else:
             revision = None
@@ -1072,4 +1164,5 @@ class SimplexChatAdapter(AdapterContract):
             "admission_failures": self.admission_failures,
             "absent_edit_drops": self.absent_edit_drops,
             "recovery_deletion_skips": self.recovery_deletion_skips,
+            "pending_edit_drops": self.pending_edit_drops,
         }
