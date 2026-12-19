@@ -300,8 +300,32 @@ class SimplexChatAdapter(AdapterContract):
                     page_info, missed = await self._history(channel, anchor)
                     self._validate_conversation(page_info, channel)
                     admitted = []
+                    created_ids: list[int] = []
                     sealed: list[tuple[int, str]] = []
+                    # The controller can apply queued work between this read
+                    # and the discovery read that scheduled the page: every
+                    # re-read row re-classifies under the same gate, so a row
+                    # that gained a deletion marker in between can neither
+                    # admit an actorless deletion nor bypass attribution.
+                    replay_created: set[int] = set()
+                    skips: list[tuple[int, str]] = []
+                    replay_rows = []
                     for row in missed:
+                        kind = codec.mutation_kind(row["meta"])
+                        if kind == "deleted" and not self._recoverable_moderation(
+                            inbox, channel, row["meta"], page_info, replay_created
+                        ):
+                            self._record_history_deletion_skip(
+                                inbox,
+                                channel,
+                                row["meta"]["itemId"],
+                                skips,
+                            )
+                            continue
+                        replay_rows.append(row)
+                    if skips:
+                        inbox.mutation_admitted_many(channel, skips, consume_item=False)
+                    for row in replay_rows:
                         try:
                             item_id = await self._ingest(
                                 page_info,
@@ -309,6 +333,7 @@ class SimplexChatAdapter(AdapterContract):
                                 "recovered",
                                 checkpoint=False,
                                 seals=sealed,
+                                created_seals=created_ids,
                             )
                         except NativeItemVersionUnavailable:
                             # An unverified lookup stays retryable, so the row
@@ -323,11 +348,13 @@ class SimplexChatAdapter(AdapterContract):
                             continue
                         if item_id is not None:
                             admitted.append(item_id)
+                            replay_created.update(created_ids)
                     # Completed revisions and their consumed IDs seal in one
                     # page transaction; a crash replays the page under the
                     # same canonical UUIDs.
-                    inbox.admitted_many(channel, admitted)
+                    inbox.admitted_many(channel, admitted, created=created_ids)
                     inbox.mutation_admitted_many(channel, sealed, consume_item=True)
+                    # the revisions it could not seal stay for later
                 inbox.initialize(channel)
                 await self._checkpoint(channel)
             await session.call("start")
@@ -348,6 +375,7 @@ class SimplexChatAdapter(AdapterContract):
         channel: str,
         meta: Mapping[str, Any],
         info: Mapping[str, Any],
+        recovered_created: set[int] | None = None,
     ) -> bool:
         """Whether a history moderation deletion names a remote deleter of a
         previously visible item.
@@ -361,7 +389,12 @@ class SimplexChatAdapter(AdapterContract):
         creation when it is enabled, and their history shape is
         indistinguishable from a later moderation of a visible item. The
         created-admission ledger is the prior-visibility evidence a
-        history row cannot carry, so the item must already be admitted.
+        history row cannot carry, so the item must already be admitted
+        there: the ledger records only items whose ``message.created``
+        decoded and admitted to core, never baseline-suppressed rows or
+        codec-excluded arrivals. ``recovered_created`` carries the
+        admissions of the replay pass currently in flight, whose ledger
+        writes batch at its page end.
         Plain, blocked and blockedByAdmin markers carry no actor, and
         missing either side stays unattributable.
         """
@@ -384,7 +417,10 @@ class SimplexChatAdapter(AdapterContract):
         ):
             return False
         item_id = meta.get("itemId")
-        return type(item_id) is int and inbox.contains(channel, item_id)
+        return type(item_id) is int and (
+            inbox.created_seen(channel, item_id)
+            or (recovered_created is not None and item_id in recovered_created)
+        )
 
     def _record_history_deletion_skip(
         self,
@@ -531,6 +567,7 @@ class SimplexChatAdapter(AdapterContract):
         checkpoint: bool = True,
         edit: _EditResolution | None = None,
         seals: list[tuple[int, str]] | None = None,
+        created_seals: list[int] | None = None,
     ) -> int | None:
         codec = self.codec
         inbox = self.inbox
@@ -541,6 +578,7 @@ class SimplexChatAdapter(AdapterContract):
         if channel not in self.channels:
             return None
         self._validate_conversation(info, channel)
+        created = False
         meta = row.get("meta")
         item_id = meta.get("itemId") if isinstance(meta, Mapping) else None
         if type(item_id) is not int or item_id <= 0:
@@ -596,11 +634,22 @@ class SimplexChatAdapter(AdapterContract):
             return None
         if event := codec.decode(info, row, version=version):
             await ctx.admit_inbound(event, provenance)
+            if kind is None:
+                # Created-admission evidence: only a decoded, admitted
+                # message.created proves prior visibility. Codec-excluded
+                # rows and baseline-suppressed history stay processed IDs
+                # without one, so their later moderation cannot fabricate a
+                # deletion for an item core never received.
+                if checkpoint:
+                    created = True
+                elif created_seals is not None:
+                    created_seals.append(item_id)
         # If this write fails, core admission deduplicates the stable UUID
         # on retry. No admitted ID is recorded before successful admission.
         # A mutation both seals its revision and consumes the item ID in one
-        # transaction: native IDs are monotonic per conversation, so no later
-        # row can reintroduce the original message.created for it.
+        # transaction (retiring the edit's pending resolution with it):
+        # native IDs are monotonic per conversation, so no later row can
+        # reintroduce the original message.created for it.
         if revision is not None:
             if seals is None:
                 # Live ingress keeps the per-record transaction.
@@ -610,7 +659,7 @@ class SimplexChatAdapter(AdapterContract):
                 # transaction; only rows whose admission succeeded join it.
                 seals.append((item_id, revision))
         elif checkpoint:
-            inbox.admitted(channel, item_id)
+            inbox.admitted(channel, item_id, created=created)
         return item_id
 
     async def _latest_item_version(

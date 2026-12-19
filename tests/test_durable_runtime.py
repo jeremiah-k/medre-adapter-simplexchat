@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -623,9 +624,8 @@ async def test_mutations_after_baseline_admit_exactly_once_on_restart(config, co
     versions = {
         10: [version(10, "Hello <SimpleX> & 世界"), version(42, "Offline edit")]
     }
-    second = SimplexChatAdapter(
-        config, session_factory=lambda _: NativeSession(config, rows, versions)
-    )
+    session = NativeSession(config, rows, versions)
+    second = SimplexChatAdapter(config, session_factory=lambda _: session)
     await second.start(ctx)
     try:
         assert ctx.admit_inbound.await_count == 1
@@ -635,19 +635,33 @@ async def test_mutations_after_baseline_admit_exactly_once_on_restart(config, co
             ":item:10:edited:v42"
         )
         assert second.inbox.mutation_seen("group:1", 10, "edited:v42")
+        # A live created admission joins the created-admission ledger.
+        session.incoming(item(20))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
     finally:
         await second.stop()
-    # A moderated deletion by another member is attributable and admits once.
+    # A moderated deletion by another member is attributable and admits
+    # once for the live-admitted item; the baselined item's created never
+    # reached core, so its moderation skips and seals instead.
     ctx.admit_inbound.reset_mock()
-    moderated = [deleted_item(10, deleted_type="moderated", deleted_by="remote-member")]
+    moderated = [
+        deleted_item(10, deleted_type="moderated", deleted_by="remote-member"),
+        deleted_item(20, deleted_type="moderated", deleted_by="remote-member"),
+    ]
     third = SimplexChatAdapter(
         config, session_factory=lambda _: NativeSession(config, moderated)
     )
     await third.start(ctx)
     try:
         assert ctx.admit_inbound.await_count == 1
-        assert ctx.admit_inbound.call_args.args[0].event_kind == "message.deleted"
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.deleted"
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:20:deleted"
+        )
+        assert third.recovery_deletion_skips == 1
         assert third.inbox.mutation_seen("group:1", 10, "deleted")
+        assert third.inbox.mutation_seen("group:1", 20, "deleted")
     finally:
         await third.stop()
     # Both replays stay idempotent across a further restart.
@@ -823,11 +837,16 @@ async def test_moderated_deletions_by_another_member_recover_exactly_once(
 ):
     """Moderation names its actor, so a remote moderator's deletion recovers."""
     ctx, _ = context
-    first = SimplexChatAdapter(
-        config, session_factory=lambda _: NativeSession(config, [item(10)])
-    )
-    await first.start(ctx)
-    await first.stop()
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        # The created event admitted to core, so the item carries the
+        # prior-visibility evidence the recovery guard requires.
+        session.incoming(item(10))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+    finally:
+        await adapter.stop()
     ctx.admit_inbound.reset_mock()
     rows = [deleted_item(10, deleted_type="moderated", deleted_by="remote-member")]
     second = SimplexChatAdapter(
@@ -859,26 +878,46 @@ async def test_moderated_deletions_by_another_member_recover_exactly_once(
 
 
 async def test_moderation_recovery_requires_prior_admission(config, context):
-    """A born-moderated row we never admitted fabricates no deletion.
+    """Only created-admission evidence recovers a moderation deletion.
 
     The pinned client stores moderation-at-arrival rows too: the item is
     created already marked (Subscriber.hs applyModeration creates the row
     marked when full delete is disabled and rewrites it to the moderated
     content when enabled), and its history shape is indistinguishable
-    from a later moderation of a visible item. Only the created-admission
-    ledger proves prior visibility, so an unadmitted moderated row skips
-    and seals like the unattributable ones while the same shape for an
-    admitted item recovers.
+    from a later moderation of a visible item. The created-admission
+    ledger — not the processed-ID ledger — proves prior visibility: a
+    text item whose message.created admitted to core recovers, while a
+    codec-excluded arrival (recorded as a processed ID without a created
+    admission, like a link preview) and a baseline-suppressed item
+    fabricate no deletion. The recovered row keeps the full-delete
+    moderation rewrite shape, rcvModerated content under the marker.
     """
     ctx, _ = context
-    first = SimplexChatAdapter(
-        config, session_factory=lambda _: NativeSession(config, [item(10)])
-    )
-    await first.start(ctx)
-    await first.stop()
+    # Item 20 baselines at first use: processed, but its created never
+    # reached core, so it carries no created admission.
+    session = NativeSession(config, [item(20)])
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        # Item 10 admits as a created text event; item 30 is a
+        # codec-excluded arrival recorded as a processed ID only.
+        session.incoming(item(10))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.incoming(item(30, file={"fileId": 3}))
+        await wait_until(lambda: not session.events)
+        assert ctx.admit_inbound.await_count == 1
+        assert adapter.inbox.contains("group:1", 30)
+        assert not adapter.inbox.created_seen("group:1", 30)
+        assert not adapter.inbox.created_seen("group:1", 20)
+        assert adapter.inbox.created_seen("group:1", 10)
+    finally:
+        await adapter.stop()
     ctx.admit_inbound.reset_mock()
+    rewrite = deleted_item(10, deleted_type="moderated", deleted_by="remote-member")
+    rewrite["content"] = {"type": "rcvModerated"}
     rows = [
-        deleted_item(10, deleted_type="moderated", deleted_by="remote-member"),
+        rewrite,
+        deleted_item(20, deleted_type="moderated", deleted_by="remote-member"),
         deleted_item(30, deleted_type="moderated", deleted_by="remote-member"),
     ]
     second = SimplexChatAdapter(
@@ -886,9 +925,8 @@ async def test_moderation_recovery_requires_prior_admission(config, context):
     )
     await second.start(ctx)
     try:
-        # Item 10 was admitted at the baseline, so its moderation recovers;
-        # item 30 never was, because a born-moderated arrival admits no
-        # created event and must not gain a fabricated deletion.
+        # Only item 10's moderation recovers; item 30's excluded arrival
+        # and item 20's baseline suppression fabricate nothing.
         assert ctx.admit_inbound.await_count == 1
         call = ctx.admit_inbound.call_args_list[0]
         assert call.args[0].event_kind == "message.deleted"
@@ -896,9 +934,9 @@ async def test_moderation_recovery_requires_prior_admission(config, context):
         assert call.args[0].source_native_ref.native_message_id.endswith(
             ":item:10:deleted"
         )
-        assert second.recovery_deletion_skips == 1
-        assert second.inbox.mutation_seen("group:1", 10, "deleted")
-        assert second.inbox.mutation_seen("group:1", 30, "deleted")
+        assert second.recovery_deletion_skips == 2
+        for item_id in (10, 20, 30):
+            assert second.inbox.mutation_seen("group:1", item_id, "deleted")
     finally:
         await second.stop()
     # The skip seals: a further restart stays silent about both items.
@@ -917,11 +955,14 @@ async def test_moderation_recovery_requires_prior_admission(config, context):
 async def test_moderation_by_the_local_member_stays_unattributable(config, context):
     """A moderation row naming this profile's own member is not recovered."""
     ctx, _ = context
-    first = SimplexChatAdapter(
-        config, session_factory=lambda _: NativeSession(config, [item(10)])
-    )
-    await first.start(ctx)
-    await first.stop()
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(10))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+    finally:
+        await adapter.stop()
     ctx.admit_inbound.reset_mock()
     second = SimplexChatAdapter(
         config,
@@ -939,29 +980,50 @@ async def test_moderation_by_the_local_member_stays_unattributable(config, conte
 
 
 async def test_hard_deletes_without_post_state_stay_unrecoverable(config, context):
-    """A hard-deleted history row never classifies as a mutation."""
+    """A hard-deleted history row never classifies as a mutation.
+
+    Discovery classifies rows the history still carries; a full hard
+    delete leaves empty history, so there is no row to re-enter, no
+    mutation to seal, and no deletion to fabricate. A full-delete
+    moderation rewrite is the different case: the marked rcvModerated row
+    keeps its actor attribution, and for an item whose created never
+    reached core it skips and seals like the unattributable ones.
+    """
     ctx, _ = context
     first = SimplexChatAdapter(
         config, session_factory=lambda _: NativeSession(config, [item(10)])
     )
     await first.start(ctx)
     await first.stop()
-    # Full-delete moderation rewrites the content and carries no marked
-    # post-state: discovery neither re-enters the row nor fabricates a
-    # deletion for the admitted item.
-    hard = item(10)
-    hard["content"] = {"type": "rcvModerated"}
+    # Hard deletion: the native row is gone — discovery walks empty history.
     ctx.admit_inbound.reset_mock()
     second = SimplexChatAdapter(
-        config, session_factory=lambda _: NativeSession(config, [hard])
+        config, session_factory=lambda _: NativeSession(config, [])
     )
     await second.start(ctx)
     try:
         assert not ctx.admit_inbound.called
         assert second.inbox.contains("group:1", 10)
         assert not second.inbox.mutation_seen("group:1", 10, "deleted")
+        assert second.recovery_deletion_skips == 0
     finally:
         await second.stop()
+    # The moderation rewrite: rcvModerated content under a moderated
+    # marker with a remote actor. Prior visibility is unproven for the
+    # baselined item, so the rewrite skips and seals instead of recovering.
+    ctx.admit_inbound.reset_mock()
+    rewrite = deleted_item(10, deleted_type="moderated", deleted_by="remote-member")
+    rewrite["content"] = {"type": "rcvModerated"}
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [rewrite])
+    )
+    await third.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert third.recovery_deletion_skips == 1
+        assert third.inbox.mutation_seen("group:1", 10, "deleted")
+    finally:
+        await third.stop()
 
 
 async def test_malformed_live_event_fails_closed(config, context):
@@ -1138,6 +1200,72 @@ def test_accepted_simplex_attempt_survives_renderer_upgrade_without_duplicate_se
             ledger.reserve(replace(original, source="retry"), "group:1", "new body")
     finally:
         ledger.close()
+
+
+async def test_replay_rereads_reapply_the_deletion_gate(config, context):
+    """Work applied between the two reads cannot fabricate a deletion.
+
+    The controller can mark a row deleted between the discovery read that
+    schedules a page and the replay re-read of the same page. The re-read
+    re-classifies under the same attribution gate: an actorless marker
+    skips and seals, a moderation of a previously admitted item recovers,
+    and the unrelated unseen row still admits.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(10))
+        session.incoming(item(11))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+    finally:
+        await adapter.stop()
+    ctx.admit_inbound.reset_mock()
+
+    class RereadMutation(NativeSession):
+        """The replay re-read sees the controller's queued work applied."""
+
+        def __init__(self, config, rows, reread_rows):
+            super().__init__(config, rows)
+            self.reread_rows = reread_rows
+            self.reads = 0
+
+        async def call(self, op, **args):
+            if op == "history":
+                self.reads += 1
+                if self.reads == 2:
+                    self.rows = self.reread_rows
+            return await super().call(op, **args)
+
+    rows = [item(10), item(11), item(20)]
+    reread = [
+        deleted_item(10),
+        deleted_item(11, deleted_type="moderated", deleted_by="remote-member"),
+        item(20),
+    ]
+    second = SimplexChatAdapter(
+        config,
+        session_factory=lambda _: RereadMutation(config, rows, reread),
+    )
+    await second.start(ctx)
+    try:
+        # Only item 11's attributed moderation and item 20's created
+        # event admit; item 10's actorless marker fabricates nothing.
+        assert ctx.admit_inbound.await_count == 2
+        kinds = [call.args[0].event_kind for call in ctx.admit_inbound.call_args_list]
+        assert kinds == ["message.deleted", "message.created"]
+        assert (
+            ctx.admit_inbound.call_args_list[0]
+            .args[0]
+            .source_native_ref.native_message_id.endswith(":item:11:deleted")
+        )
+        assert ctx.admit_inbound.call_args_list[0].args[1] == "recovered"
+        assert second.recovery_deletion_skips == 1
+        assert second.inbox.mutation_seen("group:1", 10, "deleted")
+        assert second.inbox.mutation_seen("group:1", 11, "deleted")
+    finally:
+        await second.stop()
 
 
 async def test_reused_native_handoff_preserves_original_wire_request(config, context):

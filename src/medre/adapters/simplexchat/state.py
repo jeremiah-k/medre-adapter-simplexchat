@@ -207,6 +207,26 @@ class InboxLedger:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS mutations (profile TEXT, channel TEXT, item INTEGER, revision TEXT, PRIMARY KEY(profile, channel, item, revision))"
         )
+        # Prior-visibility evidence for moderation recovery: only items
+        # whose message.created decoded and admitted to core enter this
+        # ledger. Baseline-suppressed rows and codec-excluded rows (link
+        # previews, files) stay processed IDs without one, so a later
+        # moderation cannot fabricate a deletion for an item core never
+        # received.
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS created (profile TEXT, channel TEXT, item INTEGER, PRIMARY KEY(profile, channel, item))"
+        )
+        # The edit resolution of a failed admission attempt: version key
+        # and body persist before the first admission attempt so a restart
+        # retries the same revision — and canonical UUID — instead of
+        # re-resolving against a native store that advanced past it.
+        self.db.execute(
+        )
+        # revisions the history carried at baseline (first use) or at an
+        # upgrade of a pre-mutation checkpoint are sealed, not new. A
+        # ledger that predates the marker replays its edit-shaped rows
+        self.db.execute(
+        )
         self.profile = profile
 
     def contains(self, channel: str, item: int) -> bool:
@@ -218,20 +238,48 @@ class InboxLedger:
             is not None
         )
 
-    def admitted(self, channel: str, item: int) -> None:
+    def created_seen(self, channel: str, item: int) -> bool:
+        """Whether core admitted this item's original ``message.created``."""
+        return (
+            self.db.execute(
+                "SELECT 1 FROM created WHERE profile=? AND channel=? AND item=?",
+                (self.profile, channel, item),
+            ).fetchone()
+            is not None
+        )
+
+    def admitted(self, channel: str, item: int, *, created: bool = False) -> None:
+        """Record one processed ID, plus its created admission when it admits."""
         with self.db:
             self.db.execute(
                 "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
                 (self.profile, channel, item),
             )
+            if created:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO created VALUES (?,?,?)",
+                    (self.profile, channel, item),
+                )
 
-    def admitted_many(self, channel: str, items: list[int]) -> None:
-        """Commit one baseline page atomically rather than fsync per item."""
+    def admitted_many(
+        self, channel: str, items: list[int], *, created: list[int] | None = None
+    ) -> None:
+        """Commit one baseline or replay page atomically, not fsync per item.
+
+        Recovered ``message.created`` admissions join the same page
+        transaction through ``created`` so the created-admission ledger
+        never trails the processed-ID write it belongs to.
+        """
         with self.db:
             self.db.executemany(
                 "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
                 ((self.profile, channel, item) for item in items),
             )
+            if created:
+                self.db.executemany(
+                    "INSERT OR IGNORE INTO created VALUES (?,?,?)",
+                    ((self.profile, channel, item) for item in created),
+                )
 
     def mutation_seen(self, channel: str, item: int, revision: str) -> bool:
         return (
