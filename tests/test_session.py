@@ -246,7 +246,6 @@ async def test_shutdown_reaps_descendants_that_keep_stdout_open(
 
     from medre.adapters.simplexchat import session as boundary
 
-    monkeypatch.setattr(boundary, "_STOP_TIMEOUT", 0.05)
     monkeypatch.setattr(boundary, "_DRAIN_TIMEOUT", 1.0)
     module = tmp_path / "sdk" / "simplex_chat.py"
     source = module.read_text().replace(
@@ -265,6 +264,16 @@ async def test_shutdown_reaps_descendants_that_keep_stdout_open(
         await session.call("start")
         child = int((tmp_path / "child.pid").read_text())
         assert os.getpgid(child) == session.process.pid
+        # Close stdin and observe the leader's exit before stopping: with
+        # the leader already reaped, stop() skips its graceful close and
+        # never signals the group, so the descendant is still alive
+        # holding stdout when the group is checked and the fenced outcome
+        # below is observed rather than timed against stop's own close
+        # deadline.
+        from conftest import wait_until
+
+        session.process.stdin.close()
+        await wait_until(lambda: session.process.returncode is not None)
         with pytest.raises(SessionError, match="process group"):
             await asyncio.wait_for(session.stop(), 5)
         assert session.reader.done()
