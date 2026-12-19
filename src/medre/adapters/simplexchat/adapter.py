@@ -614,6 +614,11 @@ class SimplexChatAdapter(AdapterContract):
                     # A moderation the attribution gate accepts is still
                     # pre-boundary history: it seals without an event, and
                     # the closed boundary admits later deletions normally.
+                    # A deletion-shaped row retires any pending edit with
+                    # evidence here too, matching the live and replay paths.
+                    self._drop_pending_edit_on_deletion(
+                        inbox, channel, row["meta"]["itemId"]
+                    )
                     if not inbox.mutation_seen(
                         channel, row["meta"]["itemId"], "deleted"
                     ):
