@@ -296,16 +296,59 @@ class InboxLedger:
         )
 
     def pending_edit(self, channel: str, item: int) -> tuple[int, dict] | None:
+        """The resolution persisted before a still-unsealed admission attempt."""
+        row = self.db.execute(
             "SELECT version_id, version FROM pending_edits WHERE profile=? AND channel=? AND item=?",
+            (self.profile, channel, item),
+        ).fetchone()
+        if row is None:
+            return None
+        return row[0], json.loads(row[1])
+
     def pending_edit_put(
+        self, channel: str, item: int, version_id: int, version: Mapping[str, Any]
+    ) -> None:
+        """Persist one resolved edit revision ahead of its admission attempt.
+
+        A failed admission, a crash, or a later restart retries this exact
+        version — and therefore the same canonical UUID — even when the
+        native store has since advanced the item past it.
+        """
+        with self.db:
+            self.db.execute(
                 "INSERT OR REPLACE INTO pending_edits VALUES (?,?,?,?,?)",
+                (
+                    self.profile,
+                    channel,
+                    item,
+                    version_id,
+                    json.dumps(version, sort_keys=True),
+                ),
+            )
+
     def _resolve_pending(self, channel: str, items: list[int]) -> None:
+        self.db.executemany(
             "DELETE FROM pending_edits WHERE profile=? AND channel=? AND item=?",
+            ((self.profile, channel, item) for item in items),
+        )
+
     def mutation_boundary(self, channel: str) -> bool:
         """Whether the mutation ledger's upgrade boundary is established."""
+        return (
+            self.db.execute(
                 "SELECT 1 FROM mutation_boundaries WHERE profile=? AND channel=?",
+                (self.profile, channel),
+            ).fetchone()
+            is not None
+        )
+
     def establish_mutation_boundary(self, channel: str) -> None:
+        with self.db:
+            self.db.execute(
                 "INSERT OR IGNORE INTO mutation_boundaries VALUES (?,?)",
+                (self.profile, channel),
+            )
+
     def mutation_admitted(
         self, channel: str, item: int, revision: str, *, consume_item: bool
     ) -> None:
