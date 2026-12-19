@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import sys
 from pathlib import Path
+from typing import Any, Mapping
 from uuid import uuid4
 
 from medre.core.events.delivery import DeliveryAttemptProvenance
@@ -221,6 +222,7 @@ class InboxLedger:
         # retries the same revision — and canonical UUID — instead of
         # re-resolving against a native store that advanced past it.
         self.db.execute(
+            "CREATE TABLE IF NOT EXISTS pending_edits (profile TEXT, channel TEXT, item INTEGER, version_id INTEGER, version TEXT, PRIMARY KEY(profile, channel, item))"
         )
         # Marks that the mutation ledger's boundary is established: the
         # revisions the history carried at baseline (first use) or at an
@@ -293,6 +295,12 @@ class InboxLedger:
             is not None
         )
 
+    def pending_edit(self, channel: str, item: int) -> tuple[int, dict] | None:
+            "SELECT version_id, version FROM pending_edits WHERE profile=? AND channel=? AND item=?",
+    def pending_edit_put(
+                "INSERT OR REPLACE INTO pending_edits VALUES (?,?,?,?,?)",
+    def _resolve_pending(self, channel: str, items: list[int]) -> None:
+            "DELETE FROM pending_edits WHERE profile=? AND channel=? AND item=?",
     def mutation_boundary(self, channel: str) -> bool:
         """Whether the mutation ledger's upgrade boundary is established."""
                 "SELECT 1 FROM mutation_boundaries WHERE profile=? AND channel=?",
@@ -305,7 +313,9 @@ class InboxLedger:
 
         Splitting the writes lets a crash land the revision while leaving
         the item unconsumed; the replay guard would then drop the mutation
-        event before core admission ever saw it.
+        event before core admission ever saw it. Consuming the item ID
+        retires the edit's pending resolution in the same transaction: an
+        admitted mutation seals, and a sealed mutation never retries.
         """
         with self.db:
             self.db.execute(
@@ -317,6 +327,7 @@ class InboxLedger:
                     "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
                     (self.profile, channel, item),
                 )
+                self._resolve_pending(channel, [item])
 
     def mutation_admitted_many(
         self, channel: str, revisions: list[tuple[int, str]], *, consume_item: bool
@@ -345,6 +356,7 @@ class InboxLedger:
                     "INSERT OR IGNORE INTO admitted VALUES (?,?,?)",
                     ((self.profile, channel, item) for item, _ in revisions),
                 )
+                self._resolve_pending(channel, [item for item, _ in revisions])
 
     def initialized(self, channel: str) -> bool:
         return (

@@ -543,6 +543,78 @@ async def test_edit_body_comes_from_the_max_version_row_not_the_feed_row(
         await adapter.stop()
 
 
+async def test_failed_recovery_admission_retries_the_original_revision(config, context):
+    """A failed admission persists the resolved revision across restarts.
+
+    If admission of recovered v42 fails, the resolution survives the
+    failed startup: the next restart retries v42 under its original UUID
+    even though the native store has gained v50, and only a later restart
+    recovers v50 as its own distinct revision.
+    """
+    ctx, _ = context
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [item(10)])
+    )
+    await first.start(ctx)
+    await first.stop()
+    ctx.admit_inbound.side_effect = RuntimeError("admission refused")
+    rows = [edited_item(10)]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(42, "Offline edit")]
+    }
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    with pytest.raises(RuntimeError, match="admission refused"):
+        await second.start(ctx)
+    # The resolution persisted before the failed attempt; the failed
+    # startup closed the adapter's own ledger, so read it through a fresh
+    # handle.
+    ledger = InboxLedger(Path(config.state_dir) / "inbox.sqlite", "profile-uuid")
+    try:
+        pending = ledger.pending_edit("group:1", 10)
+        assert pending is not None
+        assert pending[0] == 42
+        assert pending[1]["msgContent"]["text"] == "Offline edit"
+    finally:
+        ledger.close()
+    # The native store gains v50 before the next startup.
+    ctx.admit_inbound.side_effect = None
+    ctx.admit_inbound.reset_mock()
+    versions[10].append(version(50, "Newer edit"))
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await third.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].payload == {"body": "Offline edit"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:10:edited:v42"
+        )
+        assert third.inbox.mutation_seen("group:1", 10, "edited:v42")
+        assert not third.inbox.mutation_seen("group:1", 10, "edited:v50")
+        assert third.inbox.pending_edit("group:1", 10) is None
+    finally:
+        await third.stop()
+    # The newer edit stays a distinct revision for the next restart.
+    ctx.admit_inbound.reset_mock()
+    fourth = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await fourth.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].payload == {"body": "Newer edit"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:10:edited:v50"
+        )
+    finally:
+        await fourth.stop()
+
+
 async def test_unverified_recovery_lookup_defers_without_aborting_startup(
     config, context
 ):

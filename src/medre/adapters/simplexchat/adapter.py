@@ -658,6 +658,14 @@ class SimplexChatAdapter(AdapterContract):
                 # attempt; re-resolving could advance it past the version
                 # whose admission failed and change the canonical UUID.
                 version_id, version = edit.version_id, edit.version
+            elif (pending := inbox.pending_edit(channel, item_id)) is not None:
+                # A previous attempt resolved this edit and failed before
+                # its revision sealed: the durable resolution retries the
+                # same version — and canonical UUID — instead of advancing
+                # to a newer native revision.
+                version_id, version = pending
+                if edit is not None:
+                    edit.version_id, edit.version = version_id, version
             else:
                 resolved = await self._latest_item_version(channel, item_id)
                 if resolved is None:
@@ -674,11 +682,14 @@ class SimplexChatAdapter(AdapterContract):
                     )
                     return None
                 version_id, version = resolved
-                # The resolution commits to the record only here, before the
-                # admission attempt: a failed admission retries this exact
-                # version, and only a sealed admission retires the holder.
+                # The resolution commits to the record and to the durable
+                # pending row before the admission attempt: a failed
+                # admission — in this process or after a restart — retries
+                # this exact version, and only a sealed admission retires
+                # the holder.
                 if edit is not None:
                     edit.version_id, edit.version = version_id, version
+                inbox.pending_edit_put(channel, item_id, version_id, version)
             revision = f"edited:v{version_id}"
         elif kind == "deleted":
             revision = "deleted"
