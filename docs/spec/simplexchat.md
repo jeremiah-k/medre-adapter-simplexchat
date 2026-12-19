@@ -64,14 +64,28 @@ can never key or decode under a fresher version. An `absent` outcome — the
 store's `chatItemNotFound` verdict, or a verified item that is now deleted or
 moderated with no version rows left — is terminal for ingress: the stale edit
 row is dropped with a warning and a diagnostic evidence counter instead of
-pinning the retry loop. An `unverified` outcome — failed read, identity
-mismatch, malformed version rows — leaves the edited row retryable, never a
+pinning the retry loop. An `unverified` outcome — failed read, identity mismatch, malformed version
+rows, a text-typed version without a string `text` field, a session deadline,
+or an unreadable result line on the lookup — leaves the edited row retryable, never a
 fallback to the `updatedAt` stamp; the same unverified raise during restart
-recovery defers the row without aborting startup. The revision seals in the
+recovery defers the row without aborting startup, and the same failure in
+live ingress degrades that one edit while the native owner keeps running.
+The session reader fails an oversized or unparseable result line's in-flight
+command recoverably and keeps the worker alive; the pinned SDK's
+`/_get item info` read exposes no response-size limit or paging, so the
+lookup relies on that containment instead of a cap. The resolved version key
+and body persist in the mutation ledger before the first admission attempt
+and retire in the sealing transaction, so a failed admission — including one
+that survives a restart — retries the same revision and canonical UUID even
+when the native store has advanced the item past it; a newer edit remains a
+distinct revision recovered later. The revision seals in the
 same ledger transaction that consumes the item ID, keeping the
 created-admission ledger intact: the original `message.created` is never
 duplicated or backfilled, replays across restarts stay idempotent, and failed
-mutation admission remains retryable with the same canonical UUID. Restart
+mutation admission remains retryable with the same canonical UUID. The
+created-admission ledger records only items whose `message.created` decoded
+and admitted to core — baseline-suppressed rows and codec-excluded arrivals
+(link previews, files) stay processed IDs without one. Restart
 discovery re-enters edit-shaped history rows so a new version id on an
 already-admitted item is recovered through the same comparison, and undecodable
 mutation rows (non-text edits, local-visibility deletion states) are consumed
@@ -101,9 +115,17 @@ First use baselines retained history and seals the mutation revisions the
 history already carries — the fixed `deleted` revision for deletion-shaped
 rows and the resolved `edited:v{N}` for edit-shaped rows, leaving any revision
 it cannot seal for later discovery — so the first restart does not replay the
-baseline's mutation history as unseen. Restart recovery walks every native page,
+baseline's mutation history as unseen, and establishes the mutation ledger's
+boundary. A checkpoint that predates the ledger establishes the same boundary
+through an upgrade pass on its first start under the ledger: the revisions
+the history already carries are sealed without admission, because an empty
+mutation table is no evidence that an edit-shaped row is new, and an
+unverified lookup defers the boundary to the next restart; edits made after
+the boundary replay under their resolved revisions. Restart recovery walks every native page,
 retains page anchors rather than offline payload history, and re-reads missing
-pages oldest first. Plain `deleted` history rows carry no actor — a local
+pages oldest first; every re-read page re-classifies its rows under the same
+attribution gate, so work the native controller applies between the
+scheduling read and the replay read cannot admit an actorless deletion. Plain `deleted` history rows carry no actor — a local
 hide and a remote delete are indistinguishable — so restart recovery skips
 them with a recorded evidence counter instead of fabricating `message.deleted`;
 a `moderated` history deletion recovers only when its `byGroupMember.memberId`

@@ -760,9 +760,19 @@ class SimplexChatAdapter(AdapterContract):
         session = self.session
         if session is None:
             raise SessionError("SimpleX session is unavailable")
-        result = await session.call(
-            "item_versions", chat_type=kind, chat_id=number, item_id=item_id
-        )
+        try:
+            result = await session.call(
+                "item_versions", chat_type=kind, chat_id=number, item_id=item_id
+            )
+        except SessionError as exc:
+            # A session deadline or an unreadable result line on this lookup
+            # is recoverable in both ingress paths: no verified answer was
+            # produced, so the edit stays retryable — deferred at startup,
+            # degraded in live ingress — instead of aborting startup or
+            # stopping the native owner. Restart discovery recovers it.
+            raise NativeItemVersionUnavailable(
+                "SimpleX item version lookup failed inside the session"
+            ) from exc
         if not isinstance(result, Mapping):
             raise NativeItemVersionUnavailable(
                 "SimpleX item version lookup reply was malformed"
@@ -791,9 +801,20 @@ class SimplexChatAdapter(AdapterContract):
             if latest is None or version_id > latest[0]:
                 latest = (version_id, row)
         version_id, row = latest
-        if not isinstance(row.get("msgContent"), Mapping) or (
-            _event_timestamp(row.get("itemVersionTs")) is None
+        content = row.get("msgContent")
+        if (
+            not isinstance(content, Mapping)
+            or _event_timestamp(row.get("itemVersionTs")) is None
+            or (
+                content.get("type") == "text"
+                and not isinstance(content.get("text"), str)
+            )
         ):
+            # A text-typed version without a string text field is the row
+            # shape the codec would reject: resolving and sealing it would
+            # suppress the later complete lookup of the same version. A
+            # well-formed non-text version stays usable and consumes the
+            # edit without an event.
             raise NativeItemVersionUnavailable(
                 "SimpleX item version rows lack usable version bodies"
             )

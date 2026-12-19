@@ -18,6 +18,7 @@ from conftest import (
 from medre.core.contracts.adapter import AdapterPermanentError
 
 from medre.adapters.simplexchat.adapter import SimplexChatAdapter
+from medre.adapters.simplexchat.session import SessionError
 from medre.adapters.simplexchat.state import InboxLedger, ProfileLease
 
 
@@ -396,13 +397,27 @@ async def test_malformed_version_rows_stay_retryable_and_unsealed(config, contex
         await wait_until(lambda: adapter.admission_failures >= 2)
         assert ctx.admit_inbound.await_count == 1
         assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v42")
+        # A text-typed version without a text field is malformed the same
+        # way: resolving and sealing it would suppress the later complete
+        # lookup of the same version.
+        session.versions[7] = [version(44, msgContent={"type": "text"})]
+        await wait_until(lambda: adapter.admission_failures >= 3)
+        assert ctx.admit_inbound.await_count == 1
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v44")
+        # The later complete lookup of the same version admits it.
+        session.versions[7] = [version(44, "Complete body")]
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        await wait_until(lambda: adapter.state == "healthy")
+        assert ctx.admit_inbound.call_args.args[0].payload == {"body": "Complete body"}
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v44")
         # A well-formed non-text version still consumes the edit without
         # an event, under its resolved revision.
         session.versions[7] = [
             version(43, msgContent={"type": "file", "name": "notes.pdf"})
         ]
-        await wait_until(lambda: adapter.state == "healthy")
-        assert ctx.admit_inbound.await_count == 1
+        session.incoming(edited_item(7))
+        await wait_until(lambda: not session.events)
+        assert ctx.admit_inbound.await_count == 2
         assert adapter.inbox.mutation_seen("group:1", 7, "edited:v43")
     finally:
         await adapter.stop()
@@ -541,6 +556,87 @@ async def test_edit_body_comes_from_the_max_version_row_not_the_feed_row(
         assert ctx.admit_inbound.await_count == 3
     finally:
         await adapter.stop()
+
+
+class SessionFailureVersions(NativeSession):
+    """A session whose item-version lookups fail inside the session.
+
+    A deadline or an unreadable result line raises ``SessionError`` out of
+    ``session.call`` without a verified answer, in both ingress paths.
+    """
+
+    def __init__(self, config, rows=None, versions=None):
+        super().__init__(config, rows, versions)
+        self.fail_versions = True
+
+    async def call(self, op, **args):
+        if op == "item_versions" and self.fail_versions:
+            raise SessionError("SimpleX native result line was unreadable")
+        return await super().call(op, **args)
+
+
+async def test_session_failure_degrades_the_edit_and_keeps_the_owner(config, context):
+    """A session failure on the item-version lookup stays retryable.
+
+    No verified answer means no event and no seal: live ingress degrades
+    that one edit while the session survives, startup defers the row
+    instead of aborting, and the edit recovers once the lookup answers.
+    """
+    ctx, _ = context
+    session = SessionFailureVersions(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.incoming(edited_item(7))
+        await wait_until(lambda: adapter.state == "degraded")
+        assert ctx.admit_inbound.await_count == 1
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v7")
+        # The native owner survived the failed lookup.
+        assert not session.closed
+        assert session.started
+        # Once the lookup answers, the still-pending record admits.
+        session.fail_versions = False
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        await wait_until(lambda: adapter.state == "healthy")
+        assert ctx.admit_inbound.call_args.args[
+            0
+        ].source_native_ref.native_message_id.endswith(":item:7:edited:v12")
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v12")
+    finally:
+        await adapter.stop()
+    # Startup takes the same deferral instead of aborting.
+    ctx.admit_inbound.reset_mock()
+    failing = SessionFailureVersions(config, [edited_item(10)])
+    second = SimplexChatAdapter(config, session_factory=lambda _: failing)
+    await second.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert not second.inbox.mutation_seen("group:1", 10, "edited:v10")
+        assert not failing.closed
+        assert second.state == "healthy"
+    finally:
+        await second.stop()
+    # The deferred row recovers once the lookup verifies.
+    ctx.admit_inbound.reset_mock()
+    rows = [edited_item(10)]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(42, "Offline edit")]
+    }
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await third.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        assert third.inbox.mutation_seen("group:1", 10, "edited:v42")
+    finally:
+        await third.stop()
 
 
 async def test_failed_recovery_admission_retries_the_original_revision(config, context):

@@ -122,11 +122,33 @@ class SimplexChatSession:
             ready = self.ready
             if stdout is None or ready is None:
                 raise SessionError("SimpleX session is unavailable")
-            while line := await stdout.readline():
+            while True:
+                try:
+                    line = await stdout.readline()
+                except ValueError:
+                    # A result line longer than the reader limit never
+                    # reached a command future; the stream reader discards
+                    # the oversized line and the worker and its stream
+                    # survive, so only the in-flight command fails. The
+                    # yield lets the stream feeder deliver the rest of the
+                    # discarded line or the next one.
+                    self._lose_result_line()
+                    await asyncio.sleep(0)
+                    continue
+                if not line:
+                    break
                 if not line.startswith(b"SXRPC "):
                     continue
-                record = json.loads(line[6:])
-                if record["kind"] == "ready":
+                try:
+                    record = json.loads(line[6:])
+                    kind = record["kind"]
+                except (ValueError, KeyError, TypeError):
+                    # One unreadable line must not fail the session: the
+                    # worker is alive, so the in-flight command fails
+                    # recoverably and the surviving stream keeps being read.
+                    self._lose_result_line()
+                    continue
+                if kind == "ready":
                     ready.set_result(record["user_id"])
                 elif record["kind"] == "wake":
                     self.wake.set()
@@ -151,6 +173,21 @@ class SimplexChatSession:
                         SessionError("SimpleX native worker disconnected")
                     )
             self.wake.set()
+
+    def _lose_result_line(self) -> None:
+        """Fail the in-flight command without failing the surviving session.
+
+        Calls serialize under ``call``'s lock, so at most one command
+        awaits a result when a line is lost. The failed future surfaces a
+        ``SessionError`` whose outcome is merely unread, not uncertain: no
+        native stop follows, and the item-version lookup translates the
+        failure into its retryable outcome.
+        """
+        for future in self.pending.values():
+            if future is not None and not future.done():
+                future.set_exception(
+                    SessionError("SimpleX native result line was unreadable")
+                )
 
     async def call(self, operation: str, **args: Any) -> Any:
         async with self.lock:
