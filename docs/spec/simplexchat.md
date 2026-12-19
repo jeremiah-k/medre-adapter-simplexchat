@@ -55,8 +55,9 @@ for deletions, and `edited:v{version_id}` for edits, keyed on the item's latest
 native `chat_item_versions` id because the client bumps `chat_items.updated_at`
 on reads and that stamp is unusable as an identity. The revision and the edit
 body resolve together from one snapshot: the worker's typed `/_get item info`
-read (active user, conversation, exact item) returns `verified` version rows,
-and the max-id row's `msgContent` is the edit body source — validated with the
+read (active user, conversation, exact item) returns a `verified` reply shaped
+to the newest (max-id) version row, and that row's `msgContent` is the edit
+body source — validated with the
 same plain-text and byte-budget rules as feed content, so a non-text version
 never decodes as `message.edited` — while the feed or history row supplies
 only identity, direction, sender metadata and policy gates; a stale row text
@@ -73,7 +74,10 @@ live ingress degrades that one edit while the native owner keeps running.
 The session reader fails an oversized or unparseable result line's in-flight
 command recoverably and keeps the worker alive; the pinned SDK's
 `/_get item info` read exposes no response-size limit or paging, so the
-lookup relies on that containment instead of a cap. The resolved version key
+lookup relies on that containment instead of a cap, with the one recorded
+exception (2026-12-19 owner ruling): the worker serializes the itemVersions
+reply to the newest version row alone, so a long version history never
+reaches the pipe. The resolved version key
 and body persist in the mutation ledger before the first admission attempt
 and retire in the sealing transaction, so a failed admission — including one
 that survives a restart — retries the same revision and canonical UUID even

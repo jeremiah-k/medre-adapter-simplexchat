@@ -219,7 +219,19 @@ class NativeSession:
                 return {"outcome": "unverified"}
             if isinstance(stored, dict):
                 return stored
-            return {"outcome": "verified", "versions": deepcopy(stored)}
+            # The worker's reply carries only the newest version row and
+            # refuses rows without usable ids; the fake mirrors that wire
+            # contract, malformed ids included.
+            newest = None
+            for row in stored:
+                row_id = row.get("chatItemVersionId") if isinstance(row, dict) else None
+                if type(row_id) is not int or not 1 <= row_id <= 2**63 - 1:
+                    return {"outcome": "unverified"}
+                if newest is None or row_id > newest["chatItemVersionId"]:
+                    newest = row
+            if newest is None:
+                return {"outcome": "unverified"}
+            return {"outcome": "verified", "version": deepcopy(newest)}
         if op == "send":
             self.sent.append(args)
             if self.fail_send:
