@@ -482,6 +482,130 @@ async def test_absent_item_drops_the_pending_edit_and_admits_the_next_event(
         await adapter.stop()
 
 
+async def test_unverified_head_edit_defers_while_later_records_admit(config, context):
+    """A persistently unverified head edit defers to a bounded tail.
+
+    Live ingress stays FIFO only up to the first verifiable record: an
+    edit whose version lookup does not verify re-enqueues behind the
+    batch with its resolution holder, so unrelated records admit and
+    polling resumes while the edit retries. Once the lookup verifies,
+    the deferred edit admits under its resolved revision.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        # The batch's head edit never verifies while an unrelated created
+        # row rides behind it in the same wake.
+        session.versions[7] = None
+        session.incoming(edited_item(7))
+        session.incoming(item(9))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.created"
+        assert event.source_native_ref.native_message_id.endswith(":item:9")
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v7")
+        # Polling resumed past the deferred edit: a later record admits.
+        session.incoming(item(11))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 3)
+        assert (
+            ctx.admit_inbound.call_args.args[0].source_native_ref.native_message_id
+        ).endswith(":item:11")
+        # Once the lookup verifies, the deferred edit admits before any
+        # later edit of the same item resolves its own revision.
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
+        await wait_until(lambda: ctx.admit_inbound.await_count == 4)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.edited"
+        assert event.payload == {"body": "Edited body"}
+        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v12")
+        await wait_until(lambda: adapter.state == "healthy")
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v12")
+    finally:
+        await adapter.stop()
+
+
+async def test_deferred_edit_holds_same_item_records_behind_it(config, context):
+    """Records of the deferred edit's item stay behind it in the queue.
+
+    A deletion of the same item needs no version lookup, so nothing but
+    the queue order keeps it from overtaking the edit deferred ahead of
+    it: the deferral moves the whole item group to the tail, and the
+    verified edit admits before the deletion of the same item.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.versions[7] = None
+        session.incoming(edited_item(7))
+        session.incoming(deleted_item(7))
+        session.incoming(item(9))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        assert ctx.admit_inbound.call_args.args[0].event_kind == "message.created"
+        assert not adapter.inbox.mutation_seen("group:1", 7, "deleted")
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
+        await wait_until(lambda: ctx.admit_inbound.await_count == 4)
+        kinds = [call.args[0].event_kind for call in ctx.admit_inbound.call_args_list]
+        assert kinds == [
+            "message.created",
+            "message.created",
+            "message.edited",
+            "message.deleted",
+        ]
+        refs = [
+            call.args[0].source_native_ref.native_message_id
+            for call in ctx.admit_inbound.call_args_list
+        ]
+        assert refs[2].endswith(":item:7:edited:v12")
+        assert adapter.inbox.mutation_seen("group:1", 7, "deleted")
+        await wait_until(lambda: adapter.state == "healthy")
+    finally:
+        await adapter.stop()
+
+
+async def test_persistently_unverified_edit_drops_with_evidence(config, context):
+    """Past the deferral bound the edit drops with evidence, not a stall."""
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.versions[7] = None
+        session.incoming(edited_item(7))
+        session.incoming(item(9))
+        await wait_until(lambda: adapter.unverified_edit_drops == 1)
+        # The dropped edit leaves its revision unsealed for restart
+        # discovery and emits no event of its own: only the two created
+        # rows admitted.
+        assert ctx.admit_inbound.await_count == 2
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v7")
+        # The queue survived the drop: a later record still admits and
+        # the loop drains to healthy instead of retrying forever.
+        session.incoming(item(11))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 3)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.created"
+        assert event.source_native_ref.native_message_id.endswith(":item:11")
+        await wait_until(lambda: adapter.state == "healthy")
+    finally:
+        await adapter.stop()
+
+
 async def test_ineligible_edit_rows_never_read_versions(config, context):
     """Direction-gated edits drop before the native version lookup.
 
