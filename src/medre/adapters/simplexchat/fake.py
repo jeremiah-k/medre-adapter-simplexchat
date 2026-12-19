@@ -22,8 +22,27 @@ from .config import SimplexChatConfig, conversation
 
 class FakeSimplexChatAdapter(SimplexChatAdapter):
     def __init__(
-        self, adapter_id: str, config: SimplexChatConfig | None = None
+        self,
+        adapter_id: str,
+        config: SimplexChatConfig | None = None,
+        chat_allowlist: tuple[str, ...] | None = None,
     ) -> None:
+        """Mirror the real adapter, scoped to an explicit destination set.
+
+        Core's fake-factory destination binding inspects factory
+        signatures for ``*_allowlist`` keywords and passes the
+        route-declared destinations, so the fake admits the channels the
+        configuration addresses to it while its gate still refuses
+        undeclared ones. Without the keyword the default ``group:1``
+        scope holds; when both are given the allowlist wins over the
+        config's own chats.
+        """
+        if chat_allowlist is not None:
+            config = (
+                replace(config, chats=chat_allowlist)
+                if config is not None
+                else SimplexChatConfig(adapter_id, chats=chat_allowlist)
+            )
         super().__init__(config or SimplexChatConfig(adapter_id, chats=("group:1",)))
         self.delivered_payloads: list[RenderingResult] = []
 
