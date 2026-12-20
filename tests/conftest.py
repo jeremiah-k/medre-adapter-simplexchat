@@ -27,7 +27,12 @@ def info():
 
 def item(number=20, **updates):
     return {
-        "meta": {"itemId": number, "itemTs": NOW.isoformat(), "itemEdited": False},
+        "meta": {
+            "itemId": number,
+            "itemTs": NOW.isoformat(),
+            "itemEdited": False,
+            "createdAt": NOW.isoformat(),
+        },
         "chatDir": {
             "type": "groupRcv",
             "groupMember": {
@@ -86,11 +91,15 @@ def version(number=41, text="Edited body", **updates):
 
 
 def baseline_version(row):
+    # The native client derives the item's baseline version from the row
+    # itself: the version stamp is the item's own itemTs and createdAt is
+    # CIMeta's, mirroring the pinned client's mkItemVersion — never the
+    # volatile updatedAt that reads and edits bump.
     return {
         "chatItemVersionId": row["meta"]["itemId"],
         "msgContent": row["content"].get("msgContent"),
-        "itemVersionTs": row["meta"].get("updatedAt", NOW.isoformat()),
-        "createdAt": NOW.isoformat(),
+        "itemVersionTs": row["meta"]["itemTs"],
+        "createdAt": row["meta"]["createdAt"],
     }
 
 
@@ -181,6 +190,11 @@ class NativeSession:
         self.closed = False
         self.sent = []
         self.fail_send = False
+        # A hard-deleted history row: the store stops returning it, and a
+        # `before` pagination anchor naming it fails with the store's
+        # chatItemNotFound. The count is the number of successful anchor
+        # reads served before the deletion lands between two reads.
+        self.anchor_deletions = {}
 
     async def start(self, **kwargs):
         pass
@@ -197,16 +211,37 @@ class NativeSession:
             assert (
                 not self.started
             ), "History recovery must finish before reception starts"
-            rows = self.rows
             before = args.get("before")
-            if before:
-                rows = rows[
-                    : next(
-                        i
-                        for i, row in enumerate(rows)
-                        if row["meta"]["itemId"] == before
-                    )
-                ]
+            if not before:
+                return {
+                    "chatInfo": info(),
+                    "chatItems": deepcopy(self.rows[-args["count"] :]),
+                }
+            remaining = self.anchor_deletions.get(before)
+            if remaining is not None:
+                if remaining > 0:
+                    self.anchor_deletions[before] = remaining - 1
+                else:
+                    # The counted anchor reads are served: the anchor row's
+                    # hard deletion lands between the last one and this read.
+                    self.rows = [
+                        row for row in self.rows if row["meta"]["itemId"] != before
+                    ]
+            if not any(row["meta"]["itemId"] == before for row in self.rows):
+                # The store fails a `before` anchor whose row no longer
+                # exists and the typed outcome carries the newest page.
+                return {
+                    "anchor": "missing",
+                    "chatInfo": info(),
+                    "chatItems": deepcopy(self.rows[-args["count"] :]),
+                }
+            rows = self.rows[
+                : next(
+                    i
+                    for i, row in enumerate(self.rows)
+                    if row["meta"]["itemId"] == before
+                )
+            ]
             return {"chatInfo": info(), "chatItems": deepcopy(rows[-args["count"] :])}
         if op == "events":
             result, self.events = self.events, []
@@ -219,7 +254,19 @@ class NativeSession:
                 return {"outcome": "unverified"}
             if isinstance(stored, dict):
                 return stored
-            return {"outcome": "verified", "versions": deepcopy(stored)}
+            # The worker's reply carries only the newest version row and
+            # refuses rows without usable ids; the fake mirrors that wire
+            # contract, malformed ids included.
+            newest = None
+            for row in stored:
+                row_id = row.get("chatItemVersionId") if isinstance(row, dict) else None
+                if type(row_id) is not int or not 1 <= row_id <= 2**63 - 1:
+                    return {"outcome": "unverified"}
+                if newest is None or row_id > newest["chatItemVersionId"]:
+                    newest = row
+            if newest is None:
+                return {"outcome": "unverified"}
+            return {"outcome": "verified", "version": deepcopy(newest)}
         if op == "send":
             self.sent.append(args)
             if self.fail_send:

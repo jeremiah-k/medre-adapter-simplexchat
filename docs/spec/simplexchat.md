@@ -55,8 +55,9 @@ for deletions, and `edited:v{version_id}` for edits, keyed on the item's latest
 native `chat_item_versions` id because the client bumps `chat_items.updated_at`
 on reads and that stamp is unusable as an identity. The revision and the edit
 body resolve together from one snapshot: the worker's typed `/_get item info`
-read (active user, conversation, exact item) returns `verified` version rows,
-and the max-id row's `msgContent` is the edit body source — validated with the
+read (active user, conversation, exact item) returns a `verified` reply shaped
+to the newest (max-id) version row, and that row's `msgContent` is the edit
+body source — validated with the
 same plain-text and byte-budget rules as feed content, so a non-text version
 never decodes as `message.edited` — while the feed or history row supplies
 only identity, direction, sender metadata and policy gates; a stale row text
@@ -65,7 +66,8 @@ store's `chatItemNotFound` verdict, or a verified item that is now deleted or
 moderated with no version rows left — is terminal for ingress: the stale edit
 row is dropped with a warning and a diagnostic evidence counter instead of
 pinning the retry loop. An `unverified` outcome — failed read, identity mismatch, malformed version
-rows, a text-typed version without a string `text` field, a session deadline,
+rows, a version body without a string `type` discriminator, a text-typed
+version without a string `text` field, a session deadline,
 or an unreadable result line on the lookup — leaves the edited row retryable, never a
 fallback to the `updatedAt` stamp; the same unverified raise during restart
 recovery defers the row without aborting startup, and the same failure in
@@ -73,7 +75,10 @@ live ingress degrades that one edit while the native owner keeps running.
 The session reader fails an oversized or unparseable result line's in-flight
 command recoverably and keeps the worker alive; the pinned SDK's
 `/_get item info` read exposes no response-size limit or paging, so the
-lookup relies on that containment instead of a cap. The resolved version key
+lookup relies on that containment instead of a cap, with the one recorded
+exception (2026-12-19 owner ruling): the worker serializes the itemVersions
+reply to the newest version row alone, so a long version history never
+reaches the pipe. The resolved version key
 and body persist in the mutation ledger before the first admission attempt
 and retire in the sealing transaction, so a failed admission — including one
 that survives a restart — retries the same revision and canonical UUID even
@@ -121,11 +126,29 @@ through an upgrade pass on its first start under the ledger: the revisions
 the history already carries are sealed without admission, because an empty
 mutation table is no evidence that an edit-shaped row is new, and an
 unverified lookup defers the boundary to the next restart; edits made after
-the boundary replay under their resolved revisions. Restart recovery walks every native page,
+the boundary replay under their resolved revisions. A created row the
+retained-ID ledger never admitted is new input even under that pass — the
+old deployment recorded everything it scanned — so the pass schedules its
+page and the establishing replay admits it through the batch with its
+created evidence while the page's mutations stay sealed boundary state. The
+carried decision survives an edit that lands between the scheduling read and
+the replay read: the now-edit-shaped row resolves its newest body and admits
+as the created message the walk scheduled, with its resolved body and
+original creation timestamp. Restart recovery walks every native page,
 retains page anchors rather than offline payload history, and re-reads missing
 pages oldest first; every re-read page re-classifies its rows under the same
 attribution gate, so work the native controller applies between the
-scheduling read and the replay read cannot admit an actorless deletion. Plain `deleted` history rows carry no actor — a local
+scheduling read and the replay read cannot admit an actorless deletion. A
+`before` anchor the store no longer holds — a hard deletion removed the
+anchor row between two reads — answers with a typed missing-anchor outcome
+that carries the newest page, and the replay re-derives its walk from that
+page with retained-ID and revision dedup, bounded at the first page the
+discovery pass would not have scheduled; deeper rows re-enter the next
+restart's discovery under freshly derived anchors instead of aborting
+startup. The replacement walk derives page anchors only and re-reads each
+bounded page oldest-first, and the restart's replay ends there: surviving
+scheduled pages re-enter the next restart's discovery, so no admitted row
+lands after newer work within one restart. Plain `deleted` history rows carry no actor — a local
 hide and a remote delete are indistinguishable — so restart recovery skips
 them with a recorded evidence counter instead of fabricating `message.deleted`;
 a `moderated` history deletion recovers only when its `byGroupMember.memberId`
@@ -144,7 +167,10 @@ the item retryable with the same canonical UUID. Recovered ID writes are batched
 per page. Both native state and the processed-ID ledger are required for recovery.
 
 Live buffering is bounded to 256 records and 1 MiB of serialized payload. Overflow
-MUST stop the native stream for recovery rather than overwrite evidence. Native
+MUST stop the native stream for recovery rather than overwrite evidence. The
+adapter's combined live-admission buffer carries the same record bound on its
+own side of the drain, and exceeding it stops the native stream for recovery
+the same way. Native
 history that expires or is deleted before recovery cannot be reconstructed;
 offline remote deletions of admitted items are likewise unrecoverable from
 history, because without the live deletion event their rows are
@@ -156,6 +182,12 @@ Rendering uses plain text with relay attribution and explicit reply/thread
 fallbacks. The adapter MUST validate channel, payload type, text budget, and exact
 attempt provenance before sending. A reservation is durable before native send.
 Only a refusal proven to precede command submission may release that reservation.
+A contained read-only lookup whose deadline passes keeps the owner alive for
+its retry, but the owner's serial command loop may still be blocked inside
+that native read; while the retired command's late reply is possible, the
+session refuses new non-contained commands before submission, so a send
+queued behind a stalled native read can never stop the owner and strand an
+uncertain reservation.
 
 An accepted native item MUST match the selected conversation, sent direction,
 and exact text. Its local queue reference is not evidence of remote receipt.

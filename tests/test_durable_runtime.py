@@ -1,3 +1,4 @@
+import asyncio
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -53,6 +54,383 @@ async def test_baseline_scans_every_page_and_handles_nonmonotonic_native_ids(
         session.incoming(item(501))
         await wait_until(lambda: not session.events)
         assert ctx.admit_inbound.await_count == 1
+    finally:
+        await adapter.stop()
+
+
+async def test_missing_history_anchor_recovers_with_a_bounded_rescan(config, context):
+    """A hard-deleted page anchor cannot abort startup or lose recovery.
+
+    The store fails a `before` anchor whose row a hard deletion removed
+    between the discovery read and the replay re-read; the typed outcome
+    carries the newest page and the replay walks older pages from it with
+    retained-ID and revision dedup, stopping at the first page the
+    discovery pass would not have scheduled.
+    """
+    ctx, _ = context
+    # Baseline over a two-page history whose older page carries an edit.
+    rows = [item(n) for n in range(1, 130)]
+    rows[29] = edited_item(30)
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await first.start(ctx)
+    try:
+        assert first.inbox.mutation_seen("group:1", 30, "edited:v30")
+    finally:
+        await first.stop()
+    # Offline: a created row lands inside the older page and another at
+    # the newest edge; the older page's anchor is hard-deleted between
+    # the discovery read and the replay re-read.
+    rows.insert(40, item(200))
+    rows.append(item(140))
+    anchor = rows[-64]["meta"]["itemId"]
+    session = NativeSession(config, rows)
+    session.anchor_deletions = {anchor: 1}
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert adapter.state == "healthy"
+        assert ctx.admit_inbound.await_count == 2
+        admitted = set()
+        for call in ctx.admit_inbound.call_args_list:
+            assert call.args[0].event_kind == "message.created"
+            assert call.args[1] == "recovered"
+            native_id = call.args[0].source_native_ref.native_message_id
+            admitted.add(native_id.rsplit(":", 1)[-1])
+        assert admitted == {"140", "200"}
+        # The sealed edit's row re-entered the walk and deduplicated.
+        assert not any(
+            call.args[0].event_kind == "message.edited"
+            for call in ctx.admit_inbound.call_args_list
+        )
+        assert adapter.inbox.mutation_seen("group:1", 30, "edited:v30")
+        # The rescan stopped at the unschedulable tail page.
+        assert not any(call_args.get("before") == 1 for _, call_args in session.calls)
+        assert session.started
+    finally:
+        await adapter.stop()
+
+
+async def test_missing_anchor_rescan_stops_at_a_deletion_only_page(config, context):
+    """The rescan walk bounds itself with discovery's own deletion gate.
+
+    Discovery schedules a page around an unattributable deletion only
+    when another row carries recoverable work, so a full-width
+    deletion-only page is never a replay page; the rescan predicate
+    applies the same attribution exclusion, and the walk stops there
+    instead of turning the page's rows into the next anchor and reading
+    one page deeper.
+    """
+    ctx, _ = context
+    seen = [item(n) for n in range(1, 128)]
+    first = SimplexChatAdapter(
+        config,
+        session_factory=lambda _: NativeSession(
+            config, seen + [item(n) for n in range(131, 194)]
+        ),
+    )
+    await first.start(ctx)
+    try:
+        assert not ctx.admit_inbound.await_count
+        assert first.inbox.mutation_boundary("group:1")
+    finally:
+        await first.stop()
+    # Four full pages, oldest first: seen rows, then a deletion-only page
+    # (a moderated marker no actor can be attributed to), then a page
+    # with an unseen create (300), then the newest page with another
+    # unseen create (320). The create page's anchor is hard-deleted
+    # between the discovery read and the replay re-read, so the rescan
+    # walks from the newest page down onto the deletion-only page.
+    deletion_page = [
+        deleted_item(number, deleted_type="moderated") for number in range(210, 274)
+    ]
+    create_page = [item(n) for n in range(65, 128)] + [item(300)]
+    newest_page = [item(n) for n in range(131, 194)] + [item(320)]
+    rows = seen[:64] + deletion_page + create_page + newest_page
+    anchor = rows[-64]["meta"]["itemId"]
+    session = NativeSession(config, rows)
+    session.anchor_deletions = {anchor: 1}
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert adapter.state == "healthy"
+        admitted = {
+            call.args[0].source_native_ref.native_message_id.rsplit(":", 1)[-1]
+            for call in ctx.admit_inbound.call_args_list
+        }
+        assert admitted == {"320", "300"}
+        # No read derives its anchor from the deletion-only page: the
+        # discovery scan walks past it under the page below's top row, and
+        # the rescan walk must stop there instead of turning its rows into
+        # the next anchor and reading one page deeper.
+        assert not any(call_args.get("before") == 273 for _, call_args in session.calls)
+        assert session.started
+    finally:
+        await adapter.stop()
+
+
+async def test_missing_anchor_rescan_replays_pages_oldest_first(config, context):
+    """Missing-anchor recovery keeps the discovery replay's page order.
+
+    The discovery pass replays missed pages oldest-first; the bounded
+    rescan that replaces a lost anchor's page admits the same way, so the
+    older page's created evidence is admitted before the newer page's
+    rows replay instead of the newest page landing first.
+    """
+    ctx, _ = context
+    rows = [item(n) for n in range(1, 130)]
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await first.start(ctx)
+    try:
+        assert not ctx.admit_inbound.await_count
+        assert first.inbox.mutation_boundary("group:1")
+    finally:
+        await first.stop()
+    # An unseen create lands in the older page and another at the newest
+    # edge; the older page's anchor is hard-deleted between the discovery
+    # read and the replay re-read, so the rescan walks both pages.
+    rows.insert(40, item(200))
+    rows.append(item(140))
+    anchor = rows[-64]["meta"]["itemId"]
+    session = NativeSession(config, rows)
+    session.anchor_deletions = {anchor: 1}
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        order = [
+            call.args[0].source_native_ref.native_message_id.rsplit(":", 1)[-1]
+            for call in ctx.admit_inbound.call_args_list
+        ]
+        assert order == ["200", "140"]
+    finally:
+        await adapter.stop()
+
+
+async def test_rescan_ends_the_original_replay_walk(config, context):
+    """The rescan owns every surviving page above its stop bound.
+
+    When the oldest scheduled anchor dies, the replacement rescan admits
+    the newest page's work and stops; resuming the original plan would
+    admit an older surviving page after newer work and break the
+    promised oldest-first admission order. The replay therefore ends
+    after a rescan, and the surviving pages re-enter the next restart's
+    discovery, which replays them oldest-first.
+    """
+    ctx, _ = context
+    rows = [item(n) for n in range(1, 257)]
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await first.start(ctx)
+    try:
+        assert not ctx.admit_inbound.await_count
+        assert first.inbox.mutation_boundary("group:1")
+    finally:
+        await first.stop()
+    # Three unseen creates across the history: one in the oldest page,
+    # one in a middle page and one at the newest edge. The oldest page's
+    # pagination anchor is hard-deleted between the discovery read and
+    # its replay re-read, so the rescan walks from the newest page and
+    # stops at the first unschedulable one.
+    rows.insert(10, item(1000))
+    rows.insert(101, item(1001))
+    rows.append(item(1002))
+    # The anchor that fetches the 1000-create's window is the 1001
+    # window's oldest row.
+    anchor = rows[67]["meta"]["itemId"]
+    session = NativeSession(config, rows)
+    session.anchor_deletions = {anchor: 1}
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        refs = [
+            call.args[0].source_native_ref.native_message_id.rsplit(":", 1)[-1]
+            for call in ctx.admit_inbound.call_args_list
+        ]
+        # Only the rescan's newest page admitted: the middle page's older
+        # create did not land after newer work.
+        assert refs == ["1002"]
+        assert adapter.state == "healthy"
+    finally:
+        await adapter.stop()
+    # The deferred pages re-enter the next restart's discovery and admit
+    # oldest-first.
+    ctx.admit_inbound.reset_mock()
+    again_session = NativeSession(config, session.rows)
+    again = SimplexChatAdapter(config, session_factory=lambda _: again_session)
+    await again.start(ctx)
+    try:
+        refs = [
+            call.args[0].source_native_ref.native_message_id.rsplit(":", 1)[-1]
+            for call in ctx.admit_inbound.call_args_list
+        ]
+        assert refs == ["1000", "1001"]
+    finally:
+        await again.stop()
+
+
+async def test_rescan_replay_rereads_each_derived_page(config, context):
+    """The rescan replays re-read pages, not the walk's captured rows.
+
+    The walk retains replacement anchors only. A row the native
+    controller applies into a walked window after the walk read it but
+    before the oldest-first replay re-reads it must admit through the
+    re-read, the same contract the discovery replay follows.
+    """
+    ctx, _ = context
+    rows = [item(n) for n in range(1, 130)]
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await first.start(ctx)
+    try:
+        assert not ctx.admit_inbound.await_count
+        assert first.inbox.mutation_boundary("group:1")
+    finally:
+        await first.stop()
+    rows.insert(40, item(200))
+    rows.append(item(140))
+    anchor = rows[-64]["meta"]["itemId"]
+
+    class AppliedBetweenWalkAndReplay(NativeSession):
+        """Feed one unseen row into the newest window mid-recovery."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.anchor_deletions = {anchor: 1}
+            self.saw_missing = False
+            self.injected = False
+
+        async def call(self, op, **args):
+            result = await super().call(op, **args)
+            if op == "history" and result.get("anchor") == "missing":
+                self.saw_missing = True
+            elif (
+                op == "history"
+                and self.saw_missing
+                and not self.injected
+                and args.get("before")
+            ):
+                # The rescan walk's first derived-page read: the row
+                # lands in the newest window, which only re-reads at the
+                # replay.
+                self.rows.append(item(999))
+                self.injected = True
+            return result
+
+    recovery = AppliedBetweenWalkAndReplay(config, rows)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: recovery)
+    await adapter.start(ctx)
+    try:
+        refs = [
+            call.args[0].source_native_ref.native_message_id.rsplit(":", 1)[-1]
+            for call in ctx.admit_inbound.call_args_list
+        ]
+        # The applied row re-classified under the re-read and admitted
+        # after the older page, the recovery order staying oldest-first.
+        assert refs == ["200", "140", "999"]
+        assert recovery.injected
+        assert adapter.state == "healthy"
+    finally:
+        await adapter.stop()
+
+
+async def test_missing_discovery_anchor_rewalks_from_the_newest_page(config, context):
+    """A discovery read survives losing its own pagination anchor.
+
+    The anchor row is deleted before the discovery walk reads the page
+    below it: the walk restarts from the newest page the typed outcome
+    carries, re-derives shifted anchors and recovers the same rows under
+    them — the replay never sees the dead anchor.
+    """
+    ctx, _ = context
+    rows = [item(n) for n in range(1, 130)]
+    rows[29] = edited_item(30)
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await first.start(ctx)
+    try:
+        assert first.inbox.mutation_seen("group:1", 30, "edited:v30")
+    finally:
+        await first.stop()
+    rows.insert(40, item(200))
+    rows.append(item(140))
+    anchor = rows[-64]["meta"]["itemId"]
+    session = NativeSession(config, rows)
+    session.anchor_deletions = {anchor: 0}
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert adapter.state == "healthy"
+        assert ctx.admit_inbound.await_count == 2
+        admitted = set()
+        for call in ctx.admit_inbound.call_args_list:
+            assert call.args[0].event_kind == "message.created"
+            assert call.args[1] == "recovered"
+            native_id = call.args[0].source_native_ref.native_message_id
+            admitted.add(native_id.rsplit(":", 1)[-1])
+        assert admitted == {"140", "200"}
+        assert not any(
+            call.args[0].event_kind == "message.edited"
+            for call in ctx.admit_inbound.call_args_list
+        )
+        # The dead anchor was read exactly once, at the discovery pass.
+        anchor_reads = [
+            call_args
+            for op, call_args in session.calls
+            if op == "history" and call_args.get("before") == anchor
+        ]
+        assert len(anchor_reads) == 1
+        assert session.started
+    finally:
+        await adapter.stop()
+
+
+async def test_missing_deep_anchor_rewalks_instead_of_aborting(config, context):
+    """A discovery walk loses a deep anchor without aborting startup.
+
+    The deleted anchor sat below the newest page, so the newest page the
+    typed outcome carries still starts at the walk's previous anchor: a
+    stale anchor set would read that as pagination not advancing and abort
+    the start. The recovery resets the anchor set and re-derives the walk,
+    recovering the deep pages under freshly derived anchors.
+    """
+    ctx, _ = context
+    rows = [item(n) for n in range(1, 194)]
+    rows[29] = edited_item(30)
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await first.start(ctx)
+    try:
+        assert first.inbox.mutation_seen("group:1", 30, "edited:v30")
+    finally:
+        await first.stop()
+    rows.append(item(210))
+    anchor = rows[-128]["meta"]["itemId"]
+    session = NativeSession(config, rows)
+    session.anchor_deletions = {anchor: 0}
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert adapter.state == "healthy"
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.created"
+        assert call.args[1] == "recovered"
+        native_id = call.args[0].source_native_ref.native_message_id
+        assert native_id.rsplit(":", 1)[-1] == "210"
+        # The deep sealed edit re-entered the rewalk and deduplicated.
+        assert not any(
+            call.args[0].event_kind == "message.edited"
+            for call in ctx.admit_inbound.call_args_list
+        )
+        assert adapter.inbox.mutation_seen("group:1", 30, "edited:v30")
+        assert session.started
     finally:
         await adapter.stop()
 
@@ -173,18 +551,26 @@ async def test_live_edit_admits_mutation_once_and_keeps_created_ledger(config, c
         session.incoming(item(7))
         await wait_until(lambda: ctx.admit_inbound.await_count == 1)
         assert ctx.admit_inbound.call_args.args[0].event_kind == "message.created"
+        # The native store carries the edit as version 12 over the original
+        # version 7; the admitted mutation resolves its key and body from
+        # that store snapshot, not from the feed row.
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
         session.incoming(edited_item(7))
         await wait_until(lambda: ctx.admit_inbound.await_count == 2)
         event = ctx.admit_inbound.call_args.args[0]
         assert event.event_kind == "message.edited"
+        assert event.payload == {"body": "Edited body"}
         assert (
             event.relations[0].target_native_ref.native_message_id
             == "profile-uuid:user:1:group:1:item:7"
         )
-        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v7")
+        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v12")
         assert ctx.admit_inbound.call_args.args[1] == "live"
         assert adapter.inbox.contains("group:1", 7)
-        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v7")
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v12")
         # A read bump of chat_items.updated_at (the native client stamps it
         # on reads) cannot manufacture a second revision: itemVersions stay
         # put, so the replayed row dedups under the same version key.
@@ -369,6 +755,61 @@ async def test_failed_admission_keeps_the_resolved_edit_stable(config, context):
         await adapter.stop()
 
 
+async def test_failed_pending_put_retries_the_resolution_before_admission(
+    config, context, monkeypatch
+):
+    """A failed pending-edit put retries the whole resolution, not the record.
+
+    The resolution commits durably before it reaches the live record: while
+    the put fails, nothing durable exists and nothing reaches core, and the
+    retry re-resolves and re-puts instead of riding a populated holder past
+    the write. Once the put lands, admission proceeds under the resolved
+    revision's canonical UUID.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
+        real_put = InboxLedger.pending_edit_put
+        puts: list[int] = []
+        release = asyncio.Event()
+
+        def flaky_put(self, channel, item_id, version_id, version):
+            puts.append(version_id)
+            if not release.is_set():
+                raise RuntimeError("ledger unavailable")
+            return real_put(self, channel, item_id, version_id, version)
+
+        monkeypatch.setattr(InboxLedger, "pending_edit_put", flaky_put)
+        session.incoming(edited_item(7))
+        await wait_until(lambda: puts and adapter.state == "degraded")
+        # The failed write committed nothing and admitted nothing.
+        assert ctx.admit_inbound.await_count == 1
+        assert adapter.inbox.pending_edit("group:1", 7) is None
+        assert all(p == 12 for p in puts)
+        release.set()
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        await wait_until(lambda: adapter.state == "healthy")
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.payload == {"body": "Edited body"}
+        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v12")
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v12")
+        assert adapter.inbox.pending_edit("group:1", 7) is None
+        # Every blocked attempt re-resolved and re-put: the lookup count
+        # tracks the put attempts, so no holder short-circuited the write.
+        lookups = [call for call in session.calls if call[0] == "item_versions"]
+        assert len(lookups) == len(puts) >= 2
+    finally:
+        await adapter.stop()
+
+
 async def test_malformed_version_rows_stay_retryable_and_unsealed(config, context):
     """A row the codec would reject must not resolve, seal or consume.
 
@@ -404,6 +845,12 @@ async def test_malformed_version_rows_stay_retryable_and_unsealed(config, contex
         await wait_until(lambda: adapter.admission_failures >= 3)
         assert ctx.admit_inbound.await_count == 1
         assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v44")
+        # A version body without a type discriminator is malformed the
+        # same way: no codec outcome can consume it.
+        session.versions[7] = [version(45, msgContent={})]
+        await wait_until(lambda: adapter.admission_failures >= 4)
+        assert ctx.admit_inbound.await_count == 1
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v45")
         # The later complete lookup of the same version admits it.
         session.versions[7] = [version(44, "Complete body")]
         await wait_until(lambda: ctx.admit_inbound.await_count == 2)
@@ -419,6 +866,13 @@ async def test_malformed_version_rows_stay_retryable_and_unsealed(config, contex
         await wait_until(lambda: not session.events)
         assert ctx.admit_inbound.await_count == 2
         assert adapter.inbox.mutation_seen("group:1", 7, "edited:v43")
+        # An image-typed version resolves the same way: the string
+        # discriminator admits a non-text body shape.
+        session.versions[7] = [version(46, msgContent={"type": "image"})]
+        session.incoming(edited_item(7))
+        await wait_until(lambda: not session.events)
+        assert ctx.admit_inbound.await_count == 2
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v46")
     finally:
         await adapter.stop()
 
@@ -478,6 +932,186 @@ async def test_absent_item_drops_the_pending_edit_and_admits_the_next_event(
         assert not adapter.inbox.mutation_seen("group:1", 7, "deleted")
         # The drop is terminal, not a degradation: the loop stays healthy.
         await wait_until(lambda: adapter.state == "healthy")
+    finally:
+        await adapter.stop()
+
+
+async def test_unverified_head_edit_defers_while_later_records_admit(config, context):
+    """A persistently unverified head edit defers to a bounded tail.
+
+    Live ingress stays FIFO only up to the first verifiable record: an
+    edit whose version lookup does not verify re-enqueues behind the
+    batch with its resolution holder, so unrelated records admit and
+    polling resumes while the edit retries. Once the lookup verifies,
+    the deferred edit admits under its resolved revision.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        # The batch's head edit never verifies while an unrelated created
+        # row rides behind it in the same wake.
+        session.versions[7] = None
+        session.incoming(edited_item(7))
+        session.incoming(item(9))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.created"
+        assert event.source_native_ref.native_message_id.endswith(":item:9")
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v7")
+        # Polling resumed past the deferred edit: a later record admits.
+        session.incoming(item(11))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 3)
+        assert (
+            ctx.admit_inbound.call_args.args[0].source_native_ref.native_message_id
+        ).endswith(":item:11")
+        # Once the lookup verifies, the deferred edit admits before any
+        # later edit of the same item resolves its own revision.
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
+        await wait_until(lambda: ctx.admit_inbound.await_count == 4)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.edited"
+        assert event.payload == {"body": "Edited body"}
+        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v12")
+        await wait_until(lambda: adapter.state == "healthy")
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v12")
+    finally:
+        await adapter.stop()
+
+
+async def test_deferred_edit_holds_same_item_records_behind_it(config, context):
+    """Records of the deferred edit's item stay behind it in the queue.
+
+    A deletion of the same item needs no version lookup, so nothing but
+    the queue order keeps it from overtaking the edit deferred ahead of
+    it: the deferral moves the whole item group to the tail, and the
+    verified edit admits before the deletion of the same item.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.versions[7] = None
+        session.incoming(edited_item(7))
+        session.incoming(deleted_item(7))
+        session.incoming(item(9))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        assert ctx.admit_inbound.call_args.args[0].event_kind == "message.created"
+        assert not adapter.inbox.mutation_seen("group:1", 7, "deleted")
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
+        await wait_until(lambda: ctx.admit_inbound.await_count == 4)
+        kinds = [call.args[0].event_kind for call in ctx.admit_inbound.call_args_list]
+        assert kinds == [
+            "message.created",
+            "message.created",
+            "message.edited",
+            "message.deleted",
+        ]
+        refs = [
+            call.args[0].source_native_ref.native_message_id
+            for call in ctx.admit_inbound.call_args_list
+        ]
+        assert refs[2].endswith(":item:7:edited:v12")
+        assert adapter.inbox.mutation_seen("group:1", 7, "deleted")
+        await wait_until(lambda: adapter.state == "healthy")
+    finally:
+        await adapter.stop()
+
+
+async def test_persistently_unverified_edit_drops_with_evidence(config, context):
+    """Past the deferral bound the edit drops with evidence, not a stall."""
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.versions[7] = None
+        session.incoming(edited_item(7))
+        session.incoming(item(9))
+        await wait_until(lambda: adapter.unverified_edit_drops == 1)
+        # The dropped edit leaves its revision unsealed for restart
+        # discovery and emits no event of its own: only the two created
+        # rows admitted.
+        assert ctx.admit_inbound.await_count == 2
+        assert not adapter.inbox.mutation_seen("group:1", 7, "edited:v7")
+        # The queue survived the drop: a later record still admits and
+        # the loop drains to healthy instead of retrying forever.
+        session.incoming(item(11))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 3)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.created"
+        assert event.source_native_ref.native_message_id.endswith(":item:11")
+        await wait_until(lambda: adapter.state == "healthy")
+    finally:
+        await adapter.stop()
+
+
+async def test_sustained_unverified_stream_restarts_at_the_pending_bound(
+    config, context
+):
+    """The combined pending buffer carries its own record bound.
+
+    Each cycle appends another native batch while every record's lookup
+    stays unverified: deferrals drain one head retry per cycle, so the
+    drop bound cannot keep up with sustained arrivals and the buffer
+    grows without the native queue's own guard seeing it. The record
+    bound restarts the owner through the permanent-failure path, and
+    restart discovery recovers the unsealed rows.
+    """
+    ctx, _ = context
+    rows: list[dict] = []
+    session = NativeSession(config, rows)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        # A fresh unverified edit for every record: nothing can complete,
+        # so every cycle appends its batch behind the stuck deferrals.
+        for number in range(300):
+            session.versions[500 + number] = None
+            session.incoming(edited_item(500 + number))
+            rows.append(session.rows.pop())
+        await wait_until(lambda: adapter.state == "failed")
+        assert session.closed
+        # Restart discovery recovers the unsealed edits once the lookups
+        # verify: the failed cycle dropped nothing and sealed nothing.
+        assert adapter.unverified_edit_drops == 0
+        session.versions.update(
+            {
+                500 + number: [version(500 + number, "Hello <SimpleX> & 世界")]
+                for number in range(300)
+            }
+        )
+        ctx.admit_inbound.reset_mock()
+        # The failed cycle stopped its session: recovery replays through a
+        # fresh worker over the same history.
+        again_session = NativeSession(config, rows, session.versions)
+        again = SimplexChatAdapter(config, session_factory=lambda _: again_session)
+        await again.start(ctx)
+        try:
+            await wait_until(lambda: ctx.admit_inbound.await_count == 300)
+            kinds = {
+                call.args[0].event_kind for call in ctx.admit_inbound.call_args_list
+            }
+            assert kinds == {"message.edited"}
+            assert again.state == "healthy"
+        finally:
+            await again.stop()
     finally:
         await adapter.stop()
 
@@ -542,18 +1176,44 @@ async def test_edit_body_comes_from_the_max_version_row_not_the_feed_row(
         assert event.event_kind == "message.edited"
         assert event.payload == {"body": "Latest"}
         assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v12")
-        # The later feed row for v12 dedups; the next version admits once.
+        # The later feed row for v12 dedups once it drains: processed
+        # against the store that still stops at v12, the sealed revision
+        # cannot admit again. The store advances to v15 only after that
+        # processing, so the dedup never races the store's next version.
         session.incoming(
             edited_item(7, text="Latest", updated_at="2026-12-18T00:00:00Z")
         )
-        session.versions[7].append(version(15, "Second"))
-        session.incoming(edited_item(7, text="Latest"))
-        await wait_until(lambda: ctx.admit_inbound.await_count == 3)
-        event = ctx.admit_inbound.call_args.args[0]
-        assert event.payload == {"body": "Second"}
-        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v15")
         await wait_until(lambda: not session.events)
-        assert ctx.admit_inbound.await_count == 3
+        assert ctx.admit_inbound.await_count == 2
+        assert [row["chatItemVersionId"] for row in session.versions[7]] == [7, 12]
+        session.versions[7].append(version(15, "Second"))
+    finally:
+        await adapter.stop()
+
+
+async def test_newest_only_reply_admits_the_event_the_full_list_admitted(
+    config, context
+):
+    """The worker's shaped newest-row reply resolves like the full list.
+
+    The item-versions reply carries only the max-id version row, so the
+    adapter's resolution and admission stay identical to the full-list
+    contract the same native store served before the shaping.
+    """
+    ctx, _ = context
+    session = NativeSession(
+        config, versions={30: [version(7, "Hello"), version(12, "Edited body")]}
+    )
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(edited_item(30, text="Hello"))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.edited"
+        assert event.payload == {"body": "Edited body"}
+        assert event.source_native_ref.native_message_id.endswith(":item:30:edited:v12")
+        await wait_until(lambda: adapter.state == "healthy" and not session.events)
     finally:
         await adapter.stop()
 
@@ -683,32 +1343,145 @@ async def test_failed_recovery_admission_retries_the_original_revision(config, c
     )
     await third.start(ctx)
     try:
-        assert ctx.admit_inbound.await_count == 1
-        call = ctx.admit_inbound.call_args_list[0]
-        assert call.args[0].payload == {"body": "Offline edit"}
-        assert call.args[0].source_native_ref.native_message_id.endswith(
+        # The pending admission seals v42 first; the just-sealed item then
+        # re-resolves in the same pass, so v50 admits behind it without
+        # waiting for another restart.
+        assert ctx.admit_inbound.await_count == 2
+        first_call, second_call = ctx.admit_inbound.call_args_list[:2]
+        assert first_call.args[0].payload == {"body": "Offline edit"}
+        assert first_call.args[0].source_native_ref.native_message_id.endswith(
             ":item:10:edited:v42"
         )
+        assert second_call.args[0].payload == {"body": "Newer edit"}
+        assert second_call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:10:edited:v50"
+        )
         assert third.inbox.mutation_seen("group:1", 10, "edited:v42")
-        assert not third.inbox.mutation_seen("group:1", 10, "edited:v50")
+        assert third.inbox.mutation_seen("group:1", 10, "edited:v50")
         assert third.inbox.pending_edit("group:1", 10) is None
     finally:
         await third.stop()
-    # The newer edit stays a distinct revision for the next restart.
+    # Both seals hold: a further restart admits nothing.
     ctx.admit_inbound.reset_mock()
     fourth = SimplexChatAdapter(
         config, session_factory=lambda _: NativeSession(config, rows, versions)
     )
     await fourth.start(ctx)
     try:
-        assert ctx.admit_inbound.await_count == 1
-        call = ctx.admit_inbound.call_args_list[0]
-        assert call.args[0].payload == {"body": "Newer edit"}
-        assert call.args[0].source_native_ref.native_message_id.endswith(
-            ":item:10:edited:v50"
-        )
+        assert not ctx.admit_inbound.called
     finally:
         await fourth.stop()
+
+
+async def test_pending_seal_releases_a_newer_revision_in_the_same_restart(
+    config, context
+):
+    """A restart with pending v7 while native holds v8 admits both events.
+
+    The replay admits the durable resolution v7 and seals it with its page;
+    the just-sealed item then re-resolves once in the same pass, so the
+    newer unsealed v8 admits behind it — v7 then v8 — instead of waiting
+    for another restart.
+    """
+    ctx, _ = context
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [item(5)])
+    )
+    await first.start(ctx)
+    await first.stop()
+    # The offline edit resolves v7 and persists its pending row, but the
+    # admission fails and the startup aborts.
+    ctx.admit_inbound.side_effect = RuntimeError("admission refused")
+    rows = [edited_item(5)]
+    versions = {5: [version(5, "Hello <SimpleX> & 世界"), version(7, "First edit")]}
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    with pytest.raises(RuntimeError, match="admission refused"):
+        await second.start(ctx)
+    # The native store gains v8 before the next startup.
+    ctx.admit_inbound.side_effect = None
+    ctx.admit_inbound.reset_mock()
+    versions[5].append(version(8, "Second edit"))
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await third.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 2
+        first_call, second_call = ctx.admit_inbound.call_args_list[:2]
+        assert first_call.args[0].payload == {"body": "First edit"}
+        assert first_call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:5:edited:v7"
+        )
+        assert second_call.args[0].payload == {"body": "Second edit"}
+        assert second_call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:5:edited:v8"
+        )
+        assert third.inbox.mutation_seen("group:1", 5, "edited:v7")
+        assert third.inbox.mutation_seen("group:1", 5, "edited:v8")
+        assert third.inbox.pending_edit("group:1", 5) is None
+    finally:
+        await third.stop()
+
+
+async def test_restart_over_a_sealed_pending_row_admits_the_next_revision(
+    config, context
+):
+    """A pending row whose stored revision is sealed cannot trap the item.
+
+    A duplicate replay of an already-sealed revision could persist a pending
+    row for it; a restart over such a row drops it and resolves afresh, so
+    a newer unsealed revision admits instead of dropping forever at the
+    revision guard.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
+        session.incoming(edited_item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v12")
+    finally:
+        await adapter.stop()
+    ctx.admit_inbound.reset_mock()
+    # Pre-poison: a pending row for the already-sealed revision, the shape
+    # a pre-fix duplicate replay left behind.
+    ledger = InboxLedger(Path(config.state_dir) / "inbox.sqlite", "profile-uuid")
+    try:
+        ledger.pending_edit_put("group:1", 7, 12, version(12, "Edited body"))
+    finally:
+        ledger.close()
+    rows = [edited_item(7)]
+    versions = {
+        7: [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+            version(16, "Newer body"),
+        ]
+    }
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await second.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].payload == {"body": "Newer body"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:7:edited:v16"
+        )
+        assert second.inbox.pending_edit("group:1", 7) is None
+        assert second.inbox.mutation_seen("group:1", 7, "edited:v16")
+    finally:
+        await second.stop()
 
 
 async def test_unverified_recovery_lookup_defers_without_aborting_startup(
@@ -777,12 +1550,20 @@ async def test_baseline_seals_mutation_revisions_and_first_restart_admits_nothin
         await second.stop()
 
 
-def prechange_inbox(config, checkpoints, items):
-    """Seed the ledger and checkpoint a pre-mutation deployment leaves."""
+def prechange_inbox(config, checkpoints, items, created=()):
+    """Seed the ledger and checkpoint a pre-mutation deployment leaves.
+
+    ``created`` seeds created-admission evidence for items whose
+    ``message.created`` admitted under the current code while the
+    channel's mutation boundary stayed deferred — the one pre-boundary
+    state whose moderation deletions pass the attribution gate.
+    """
     state_dir = Path(config.state_dir)
     state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     inbox = InboxLedger(state_dir / "inbox.sqlite", "profile-uuid")
     inbox.admitted_many("group:1", items)
+    for created_item in created:
+        inbox.admitted("group:1", created_item, created=True)
     inbox.initialize("group:1")
     inbox.close()
     checkpoints["simplexchat:1:group:1"] = SimpleNamespace(
@@ -848,6 +1629,273 @@ async def test_upgrade_boundary_seals_prechange_edits_and_admits_post_boundary_e
         assert call.args[0].source_native_ref.native_message_id.endswith(
             ":item:12:edited:v50"
         )
+    finally:
+        await second.stop()
+
+
+async def test_upgrade_boundary_skips_sealing_an_item_with_a_pending_edit(
+    config, context
+):
+    """Pending admissions take precedence over boundary sealing.
+
+    An upgrade start whose lookup deferred, followed by a live edit whose
+    admission failed, leaves a pending resolution on an item whose revision
+    the boundary pass would otherwise seal. Sealing it would strand the
+    durable resolution at the replay's revision guard forever, so the pass
+    skips the item without a native lookup: the boundary closes without its
+    seal and the next restart's discovery admits the pending resolution.
+    """
+    ctx, checkpoints = context
+    prechange_inbox(config, checkpoints, [10, 12])
+    rows = [item(10), edited_item(12)]
+    # Restart #1: the upgrade lookup for item 12 is unverified, so the
+    # boundary stays open while live ingress already runs.
+    session = NativeSession(
+        config, rows, versions={10: [version(10, "Hello <SimpleX> & 世界")], 12: None}
+    )
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert not adapter.inbox.mutation_boundary("group:1")
+        # The live edit resolves and persists its pending row, but its
+        # admission fails and the loop degrades.
+        session.versions[12] = [
+            version(12, "Hello <SimpleX> & 世界"),
+            version(50, "Post-boundary edit"),
+        ]
+        ctx.admit_inbound.side_effect = RuntimeError("storage unavailable")
+        session.incoming(edited_item(12))
+        await wait_until(lambda: adapter.admission_failures > 0)
+        assert adapter.inbox.pending_edit("group:1", 12) is not None
+    finally:
+        await adapter.stop()
+    # Restart #2: the boundary pass skips the pending item instead of
+    # sealing edited:v50, and the boundary closes.
+    ctx.admit_inbound.side_effect = None
+    ctx.admit_inbound.reset_mock()
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界")],
+        12: [
+            version(12, "Hello <SimpleX> & 世界"),
+            version(50, "Post-boundary edit"),
+        ],
+    }
+    second_session = NativeSession(config, [item(10), edited_item(12)], versions)
+    second = SimplexChatAdapter(config, session_factory=lambda _: second_session)
+    await second.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert not any(op == "item_versions" for op, _ in second_session.calls)
+        assert second.inbox.mutation_boundary("group:1")
+        assert not second.inbox.mutation_seen("group:1", 12, "edited:v50")
+        assert second.inbox.pending_edit("group:1", 12) is not None
+    finally:
+        await second.stop()
+    # Restart #3: discovery re-enters the row and the pending resolution
+    # admits before the seal lands.
+    ctx.admit_inbound.reset_mock()
+    third = SimplexChatAdapter(
+        config,
+        session_factory=lambda _: NativeSession(
+            config, [item(10), edited_item(12)], versions
+        ),
+    )
+    await third.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.edited"
+        assert call.args[0].payload == {"body": "Post-boundary edit"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:12:edited:v50"
+        )
+        assert third.inbox.mutation_seen("group:1", 12, "edited:v50")
+        assert third.inbox.pending_edit("group:1", 12) is None
+    finally:
+        await third.stop()
+
+
+async def test_upgrade_boundary_admits_unseen_created_rows_and_seals_mutations(
+    config, context
+):
+    """The upgrade start recovers unseen created rows; its page seals.
+
+    A pre-mutation checkpoint's retained-ID ledger records everything the
+    old deployment scanned, so a created row it never admitted arrived
+    after its last pass and is new input even under the boundary. The
+    page's mutations stay sealed boundary state — a moderation whose
+    attribution gate accepts seals without an event exactly like a
+    first-use baseline, and the plain deletion keeps its evidence skip.
+    """
+    ctx, checkpoints = context
+    # Item 20's created event admitted under the current code while the
+    # boundary stayed deferred, so its moderation is attributable.
+    prechange_inbox(config, checkpoints, [10, 20], created=(20,))
+    rows = [
+        edited_item(10),
+        item(30),
+        deleted_item(20, deleted_type="moderated", deleted_by="remote-member"),
+        deleted_item(40),
+    ]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(11, "Baseline edit")]
+    }
+    adapter = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await adapter.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.created"
+        assert call.args[1] == "recovered"
+        assert call.args[0].source_native_ref.native_message_id.endswith(":item:30")
+        assert adapter.inbox.contains("group:1", 30)
+        assert adapter.inbox.created_seen("group:1", 30)
+        # The recoverable moderation and the plain deletion seal without
+        # admitting; the pre-boundary edit seals like the baseline.
+        assert adapter.inbox.mutation_seen("group:1", 20, "deleted")
+        assert adapter.inbox.mutation_seen("group:1", 40, "deleted")
+        assert adapter.inbox.mutation_seen("group:1", 10, "edited:v11")
+        assert adapter.recovery_deletion_skips == 1
+        assert adapter.inbox.mutation_boundary("group:1")
+    finally:
+        await adapter.stop()
+    # A further restart stays silent: the recovered row is retained and
+    # the page's mutations are sealed.
+    ctx.admit_inbound.reset_mock()
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await second.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert second.recovery_deletion_skips == 0
+    finally:
+        await second.stop()
+
+
+async def test_upgrade_replay_carries_the_created_decision_across_an_edit(
+    config, context
+):
+    """The upgrade pass's created decision survives an edit-between-reads.
+
+    The walk schedules an unseen created row; if the native controller
+    edits the item before the replay re-read, the now-edit-shaped row
+    resolves its newest body and admits as the created message the walk
+    scheduled instead of being skipped while the boundary closes.
+    """
+    ctx, checkpoints = context
+    # A pre-mutation deployment: the next start is the upgrade pass.
+    prechange_inbox(config, checkpoints, [10])
+    rows = [edited_item(10), item(200)]
+
+    class EditBetweenReads(NativeSession):
+        """Serve the item created-shaped once, edit-shaped afterwards."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.none_reads = 0
+
+        async def call(self, op, **args):
+            result = await super().call(op, **args)
+            if op == "history" and not args.get("before"):
+                self.none_reads += 1
+                if self.none_reads > 1:
+                    items = result.get("chatItems", [])
+                    for index, row in enumerate(items):
+                        if row["meta"]["itemId"] == 200:
+                            items[index] = edited_item(200)
+            return result
+
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(11, "Baseline edit")]
+    }
+    session = EditBetweenReads(config, rows, versions)
+    session.versions[200] = [version(9, "Carried body")]
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.created"
+        assert call.args[1] == "recovered"
+        # The carried body comes from the resolved version row and the
+        # event keeps the created identity.
+        assert call.args[0].payload == {"body": "Carried body"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(":item:200")
+        assert adapter.inbox.contains("group:1", 200)
+        assert adapter.inbox.created_seen("group:1", 200)
+        # The boundary closed; the resolved revision stayed unsealed for
+        # its own edit-shaped replay.
+        assert adapter.inbox.mutation_boundary("group:1")
+        assert not adapter.inbox.mutation_seen("group:1", 200, "edited:v9")
+    finally:
+        await adapter.stop()
+    # The resolved edit replays once under its revision on a later
+    # restart: discovery sees the row edit-shaped and the item admitted.
+    ctx.admit_inbound.reset_mock()
+    again_session = NativeSession(
+        config,
+        [edited_item(10), edited_item(200)],
+        {**versions, 200: [version(9, "Carried body")]},
+    )
+    again = SimplexChatAdapter(config, session_factory=lambda _: again_session)
+    await again.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.edited"
+        assert call.args[0].payload == {"body": "Carried body"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:200:edited:v9"
+        )
+        assert again.inbox.mutation_seen("group:1", 200, "edited:v9")
+    finally:
+        await again.stop()
+
+
+async def test_unverified_first_use_baseline_defers_the_edit_and_admits_others(
+    config, context
+):
+    """A first-use baseline tolerates an unverified edit lookup.
+
+    The item id is already among the baseline's admitted IDs and the
+    revision stays unsealed, so the boundary contract leaves the row for
+    the next discovery instead of aborting the first start.
+    """
+    ctx, _ = context
+    rows = [item(10), edited_item(11), item(12)]
+    session = NativeSession(config, rows)
+    session.versions[11] = None
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert adapter.inbox.contains("group:1", 10)
+        assert adapter.inbox.contains("group:1", 11)
+        assert adapter.inbox.contains("group:1", 12)
+        assert not adapter.inbox.mutation_seen("group:1", 11, "edited:v11")
+        assert adapter.inbox.mutation_boundary("group:1")
+    finally:
+        await adapter.stop()
+    # The deferred row admits once the lookup verifies on a later restart.
+    ctx.admit_inbound.reset_mock()
+    versions = {11: [version(11, "Hello <SimpleX> & 世界"), version(42, "Later edit")]}
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    await second.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.edited"
+        assert call.args[1] == "recovered"
+        assert call.args[0].payload == {"body": "Later edit"}
+        assert call.args[0].source_native_ref.native_message_id.endswith(
+            ":item:11:edited:v42"
+        )
+        assert second.inbox.mutation_seen("group:1", 11, "edited:v42")
     finally:
         await second.stop()
 
@@ -984,6 +2032,18 @@ async def test_second_edit_with_higher_version_admits_once_under_a_new_uuid(
         session.incoming(item(9))
         await wait_until(lambda: ctx.admit_inbound.await_count == 4)
         assert ctx.admit_inbound.call_args.args[0].event_kind == "message.created"
+        # A duplicate replay of the sealed revision persists no pending row:
+        # the resolution's guard drops it before the durable write, so the
+        # next live edit resolves afresh and admits.
+        assert adapter.inbox.pending_edit("group:1", 7) is None
+        session.versions[7].append(version(16, "Third body"))
+        session.incoming(edited_item(7, text="Third body"))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 5)
+        assert ctx.admit_inbound.call_args.args[0].payload == {"body": "Third body"}
+        assert ctx.admit_inbound.call_args.args[
+            0
+        ].source_native_ref.native_message_id.endswith(":item:7:edited:v16")
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v16")
     finally:
         await adapter.stop()
 
@@ -1071,6 +2131,121 @@ async def test_restart_skips_unattributable_deleted_rows_and_records_the_skip(
     try:
         assert not ctx.admit_inbound.called
         assert third.recovery_deletion_skips == 0
+    finally:
+        await third.stop()
+
+
+async def test_plain_deletion_drops_the_pending_edit_with_evidence(config, context):
+    """An unattributable deletion retires the item's pending edit.
+
+    The admitted-deletion retirement covers deletion rows the history
+    cannot attribute too: the stranded row neither survives to retry a body
+    the deleted item can no longer carry, nor drops silently — the drop is
+    counted and surfaced in diagnostics.
+    """
+    ctx, _ = context
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [item(10)])
+    )
+    await first.start(ctx)
+    await first.stop()
+    # The offline edit resolves v42 and persists its pending row; the
+    # admission fails and the startup aborts.
+    ctx.admit_inbound.side_effect = RuntimeError("admission refused")
+    rows = [edited_item(10)]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(42, "Offline edit")]
+    }
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    with pytest.raises(RuntimeError, match="admission refused"):
+        await second.start(ctx)
+    ledger = InboxLedger(Path(config.state_dir) / "inbox.sqlite", "profile-uuid")
+    try:
+        assert ledger.pending_edit("group:1", 10) is not None
+    finally:
+        ledger.close()
+    # The item is plain-deleted while offline: the unattributable history
+    # row drops the pending edit with evidence instead of stranding it.
+    ctx.admit_inbound.side_effect = None
+    ctx.admit_inbound.reset_mock()
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [deleted_item(10)])
+    )
+    await third.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert third.recovery_deletion_skips == 1
+        assert third.pending_edit_drops == 1
+        assert third.diagnostics()["pending_edit_drops"] == 1
+        assert third.inbox.pending_edit("group:1", 10) is None
+        assert third.inbox.mutation_seen("group:1", 10, "deleted")
+    finally:
+        await third.stop()
+    # The drop is terminal: a further restart stays silent and recounts
+    # nothing.
+    ctx.admit_inbound.reset_mock()
+    fourth = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [deleted_item(10)])
+    )
+    await fourth.start(ctx)
+    try:
+        assert not ctx.admit_inbound.called
+        assert fourth.recovery_deletion_skips == 0
+        assert fourth.pending_edit_drops == 0
+    finally:
+        await fourth.stop()
+
+
+async def test_moderation_deletion_drops_the_pending_edit_with_evidence(
+    config, context
+):
+    """A recovered moderation deletion retires the pending edit with evidence.
+
+    The admitted-deletion retirement keeps dropping the unadmitted edit
+    when the moderation recovers, and the loss is counted and logged like
+    the unattributable forms instead of retiring silently.
+    """
+    ctx, _ = context
+    session = NativeSession(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        # The created event admits, so the item carries the prior-visibility
+        # evidence the moderation guard requires.
+        session.incoming(item(10))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+    finally:
+        await adapter.stop()
+    ctx.admit_inbound.side_effect = RuntimeError("admission refused")
+    rows = [edited_item(10)]
+    versions = {
+        10: [version(10, "Hello <SimpleX> & 世界"), version(42, "Offline edit")]
+    }
+    second = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows, versions)
+    )
+    with pytest.raises(RuntimeError, match="admission refused"):
+        await second.start(ctx)
+    ctx.admit_inbound.side_effect = None
+    ctx.admit_inbound.reset_mock()
+    # A moderation deletion by another member recovers; the pending edit
+    # drops with evidence instead of surviving the deleted item.
+    deleted = deleted_item(10, deleted_type="moderated", deleted_by="remote-member")
+    third = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, [deleted])
+    )
+    await third.start(ctx)
+    try:
+        assert ctx.admit_inbound.await_count == 1
+        call = ctx.admit_inbound.call_args_list[0]
+        assert call.args[0].event_kind == "message.deleted"
+        assert call.args[1] == "recovered"
+        assert third.recovery_deletion_skips == 0
+        assert third.pending_edit_drops == 1
+        assert third.inbox.pending_edit("group:1", 10) is None
+        assert third.inbox.mutation_seen("group:1", 10, "deleted")
     finally:
         await third.stop()
 
@@ -1334,6 +2509,51 @@ async def test_recovery_replays_missed_pages_oldest_first(config, context):
         assert all(
             call.args[1] == "recovered" for call in ctx.admit_inbound.await_args_list
         )
+    finally:
+        await adapter.stop()
+
+
+async def test_stalled_contained_lookup_releases_the_handoff_reservation(
+    config,
+    context,
+):
+    """A send refused behind a stalled contained lookup releases cleanly.
+
+    The session refuses non-contained commands while a retired lookup's
+    late reply is still possible; deliver sees the pre-write refusal,
+    releases the reservation, and the same attempt retries once the
+    worker's serial loop is free again.
+    """
+    from medre.core.contracts.adapter import AdapterSendError
+
+    from medre.adapters.simplexchat.session import SessionUnavailable
+
+    stalled = True
+
+    class StalledLookup(NativeSession):
+        async def call(self, op, **kwargs):
+            if stalled and op in {"send", "quote_target"}:
+                raise SessionUnavailable(
+                    "SimpleX session awaits a contained command's late reply"
+                )
+            return await super().call(op, **kwargs)
+
+    session = StalledLookup(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(context[0])
+    try:
+        with pytest.raises(AdapterSendError, match="before send"):
+            await adapter.deliver(rendered(attempt()))
+        # The refusal preceded submission, so no reservation stranded.
+        assert (
+            adapter.ledger.db.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0]
+            == 0
+        )
+        assert not session.sent
+        stalled = False
+        result = await adapter.deliver(rendered(attempt()))
+        assert result.confirmation_level == "local_queue"
+        assert len(session.sent) == 1
     finally:
         await adapter.stop()
 

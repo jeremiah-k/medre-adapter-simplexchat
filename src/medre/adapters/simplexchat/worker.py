@@ -92,8 +92,12 @@ async def chat_item_versions(
 
     Version rows live in ``chat_item_versions``, not on event or history
     rows; the lookup therefore verifies active user, conversation and exact
-    item identity before handing the rows on. ``verified`` carries those
-    rows. ``absent`` is terminal: the store reports the item missing
+    item identity before handing the rows on. ``verified`` carries exactly
+    the newest of those rows — the adapter resolves only the max-id row,
+    so the full list never crosses the wire (the one response-size
+    exception to the recorded containment decision that otherwise leaves
+    the session reader's line limit as the boundary; owner ruling
+    2026-12-19). ``absent`` is terminal: the store reports the item missing
     (``ChatAPIError.store_error_type == "chatItemNotFound"``) or a verified
     exact item is now deleted or moderated with no version rows left.
     ``unverified`` covers a failed read, every identity or shape
@@ -102,7 +106,10 @@ async def chat_item_versions(
     client synthesizes one row when the store holds none), so an omitted
     or non-list value is a malformed reply, never authoritative history —
     so the caller can keep the triggering row retryable instead of
-    trusting a volatile ``updatedAt`` stamp.
+    trusting a volatile ``updatedAt`` stamp. Any row whose
+    ``chatItemVersionId`` is not a usable integer is the same malformed
+    reply: the outcome stays ``unverified`` rather than silently dropping
+    history the caller cannot distinguish from absence.
     """
     from .codec import chat_channel
 
@@ -167,7 +174,62 @@ async def chat_item_versions(
         if isinstance(marker, dict) and marker.get("type") in {"deleted", "moderated"}:
             return {"outcome": "absent"}
         return {"outcome": "unverified"}
-    return {"outcome": "verified", "versions": versions}
+    newest: dict[str, Any] | None = None
+    for row in versions:
+        version_id = row.get("chatItemVersionId") if isinstance(row, dict) else None
+        if type(version_id) is not int or not 1 <= version_id <= 2**63 - 1:
+            return {"outcome": "unverified"}
+        if newest is None or version_id > newest["chatItemVersionId"]:
+            newest = row
+    return {"outcome": "verified", "version": newest}
+
+
+async def chat_history_page(
+    api: Any, *, chat_type: str, chat_id: int, before: int | None, count: int
+) -> dict[str, Any]:
+    """Read one chat history page under a typed missing-anchor outcome.
+
+    Pagination anchors name a retained row: the store resolves the
+    ``before`` item before slicing the page below it, so a hard-deleted
+    anchor row fails the read with ``ChatAPIError.store_error_type ==
+    "chatItemNotFound"``. The typed ``anchor_missing`` outcome carries
+    the newest page with it, so the caller can re-derive its walk instead
+    of aborting; every other read failure and a malformed page response
+    stay errors the session reports.
+    """
+    if chat_type not in {"group", "direct"} or any(
+        type(value) is not int or not 1 <= value <= 2**63 - 1
+        for value in (chat_id, count)
+    ):
+        raise ValueError("Invalid native history scope")
+    if before is not None and (type(before) is not int or not 1 <= before <= 2**63 - 1):
+        raise ValueError("Invalid native history anchor")
+    if before is None:
+        return await api.api_get_chat(chat_type, chat_id, count)
+    address = ("#" if chat_type == "group" else "@") + str(chat_id)
+    try:
+        response = await api.send_chat_cmd(
+            f"/_get chat {address} before={before} count={count}"
+        )
+    except Exception as exc:
+        # The store's typed absence verdict rides ChatAPIError; the import
+        # stays behind the availability probe so the fake boundary and
+        # offline diagnostics need no native library.
+        from .compat import HAS_SIMPLEXCHAT
+
+        if HAS_SIMPLEXCHAT:
+            from simplex_chat.core import ChatAPIError
+
+            if (
+                isinstance(exc, ChatAPIError)
+                and exc.store_error_type == "chatItemNotFound"
+            ):
+                newest = await api.api_get_chat(chat_type, chat_id, count)
+                return {"anchor": "missing", **newest}
+        raise
+    if not isinstance(response, dict) or response.get("type") != "apiChat":
+        raise RuntimeError("Unexpected native history response")
+    return response["chat"]
 
 
 def _moderated_post_state(marked: dict[str, Any]) -> bool:
@@ -345,20 +407,13 @@ async def main() -> None:
                         await api.start_chat()
                         result: object = True
                     elif operation == "history":
-                        kind, number = args["chat_type"], args["chat_id"]
-                        before = args.get("before")
-                        if before:
-                            ref = ("#" if kind == "group" else "@") + str(int(number))
-                            response = await api.send_chat_cmd(
-                                f"/_get chat {ref} before={int(before)} count=64"
-                            )
-                            if response.get("type") != "apiChat":
-                                raise RuntimeError("Unexpected native history response")
-                            result = response["chat"]
-                        else:
-                            result = await api.api_get_chat(
-                                kind, number, args.get("count", 64)
-                            )
+                        result = await chat_history_page(
+                            api,
+                            chat_type=args["chat_type"],
+                            chat_id=args["chat_id"],
+                            before=args.get("before"),
+                            count=args.get("count", 64),
+                        )
 
                     elif operation == "events":
                         result = queue.take()

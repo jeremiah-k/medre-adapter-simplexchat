@@ -104,11 +104,35 @@ class _EditResolution:
     succeed: a failed admission retries the same resolved version — and
     the same canonical UUID — instead of re-resolving against a native
     store that may have advanced past it. An unverified lookup resolves
-    nothing and is retried whole.
+    nothing and is retried whole; ``deferrals`` counts the tail
+    re-enqueues spent by one unverified record.
     """
 
     version_id: int | None = None
     version: Mapping[str, Any] | None = None
+    deferrals: int = 0
+
+
+# An unverified head edit re-enqueues behind its batch this many times
+# before dropping with evidence. The native event queue keeps draining
+# during the retries, and the bound keeps a lookup that never verifies
+# from deferring the records behind the edit without end.
+_UNVERIFIED_EDIT_DEFERRAL_LIMIT = 16
+# The combined live-admission buffer's record bound. The native queue
+# bounds its own memory at the same record count; the adapter's drain can
+# outrun that guard, so the combined pending buffer carries the bound
+# itself and restarts the owner through the permanent-failure path.
+_PENDING_ADMISSION_LIMIT = 256
+
+
+def _record_item_id(record: Any) -> int | None:
+    """Read a live record's item id tolerantly; malformed rows read as None."""
+    if not isinstance(record, Mapping):
+        return None
+    item = record.get("chatItem")
+    meta = item.get("meta") if isinstance(item, Mapping) else None
+    item_id = meta.get("itemId") if isinstance(meta, Mapping) else None
+    return item_id if type(item_id) is int else None
 
 
 class SimplexChatAdapter(AdapterContract):
@@ -143,7 +167,9 @@ class SimplexChatAdapter(AdapterContract):
         self._reported_health: str | None = None
         self.admission_failures = 0
         self.absent_edit_drops = 0
+        self.unverified_edit_drops = 0
         self.recovery_deletion_skips = 0
+        self.pending_edit_drops = 0
 
     async def start(self, ctx: AdapterContext) -> None:
         if self.session is not None:
@@ -217,8 +243,31 @@ class SimplexChatAdapter(AdapterContract):
                 # never replayed as new merely because the table is empty.
                 establishing = not inbox.mutation_boundary(channel)
                 boundary_deferrals = 0
+                anchor_recovered = False
+                # The upgrade pass carries each scheduled page's
+                # created-admission decision to its replay read, keyed by
+                # the same anchor the replay re-read names: an edit that
+                # lands between the two reads must not silently drop the
+                # creation the walk scheduled.
+                missed_created: dict[int | None, set[int]] = {}
                 while True:
-                    info, rows = await self._history(channel, before)
+                    info, rows, anchor_missing = await self._history(channel, before)
+                    if anchor_missing:
+                        if anchor_recovered:
+                            raise AdapterPermanentError(
+                                "SimpleX history anchors did not survive pagination"
+                            )
+                        # The store lost the `before` anchor row between two
+                        # page reads. The typed outcome carries the newest
+                        # page: rewalk from it under the same classification —
+                        # retained IDs and sealed revisions deduplicate every
+                        # re-read row — with a fresh anchor set, because the
+                        # deletion shifted the page windows. A second loss in
+                        # one walk is a store deleting anchors faster than
+                        # pagination advances; startup refuses that.
+                        anchor_recovered = True
+                        anchors = set()
+                        before = None
                     self._validate_conversation(info, channel)
                     if initialized and not establishing:
                         # Native history is chronological within a page, but
@@ -267,8 +316,16 @@ class SimplexChatAdapter(AdapterContract):
                         # admitting them, exactly like a first-use baseline;
                         # only the deletions the attribution gate accepts
                         # would replay, and the created-admission ledger is
-                        # empty before any admission, so none do here.
+                        # empty before any admission, so none do here. A
+                        # created row the retained-ID ledger never admitted is
+                        # the opposite case: the old deployment recorded
+                        # everything it scanned, so the row arrived after its
+                        # last pass and the establishing replay below admits
+                        # it as new input while the page's mutations stay
+                        # sealed boundary state.
                         skip_seals: list[tuple[int, str]] = []
+                        missed = []
+                        page_created: set[int] = set()
                         for row in rows:
                             kind = codec.mutation_kind(row["meta"])
                             if kind == "deleted" and not self._recoverable_moderation(
@@ -281,6 +338,12 @@ class SimplexChatAdapter(AdapterContract):
                                     skip_seals,
                                 )
                                 continue
+                            if kind is None and not inbox.contains(
+                                channel, row["meta"]["itemId"]
+                            ):
+                                missed.append(row)
+                                page_created.add(row["meta"]["itemId"])
+                                continue
                             if kind != "edited":
                                 continue
                             if not codec.edit_eligible(info, row):
@@ -288,6 +351,18 @@ class SimplexChatAdapter(AdapterContract):
                                 # version read; they stay unsealed and the
                                 # next discovery rejects them again without
                                 # native round trips.
+                                continue
+                            if (
+                                inbox.pending_edit(channel, row["meta"]["itemId"])
+                                is not None
+                            ):
+                                # Pending admissions take precedence over
+                                # boundary sealing: sealing the stored
+                                # revision would strand the durable
+                                # resolution at the replay's revision guard
+                                # forever, so the item stays unsealed and its
+                                # row re-enters discovery once the boundary
+                                # closes.
                                 continue
                             try:
                                 revision = await self._baseline_revision(
@@ -306,6 +381,10 @@ class SimplexChatAdapter(AdapterContract):
                             inbox.mutation_admitted_many(
                                 channel, skip_seals, consume_item=False
                             )
+                        if missed:
+                            missed_pages.append(before)
+                            if page_created:
+                                missed_created[before] = page_created
                     else:
                         # On first use the existing history is a baseline, not
                         # an ingress replay. Batch its durable ID writes and
@@ -329,9 +408,19 @@ class SimplexChatAdapter(AdapterContract):
                             if kind == "deleted":
                                 sealed.append((item_id, "deleted"))
                             elif kind == "edited":
-                                revision = await self._baseline_revision(
-                                    channel, item_id
-                                )
+                                try:
+                                    revision = await self._baseline_revision(
+                                        channel, item_id
+                                    )
+                                except NativeItemVersionUnavailable:
+                                    # The deferral the other baseline callers
+                                    # already take: the item id is among the
+                                    # baseline's admitted IDs and the revision
+                                    # stays unsealed, so the next restart's
+                                    # discovery admits it under the boundary
+                                    # contract instead of aborting the first
+                                    # start.
+                                    continue
                                 if revision is not None:
                                     sealed.append((item_id, revision))
                         inbox.admitted_many(channel, admitted_ids)
@@ -351,63 +440,36 @@ class SimplexChatAdapter(AdapterContract):
                 for anchor in reversed(missed_pages):
                     # Retain only page anchors, not the entire offline payload
                     # history. Re-read one bounded page for oldest-first ingress.
-                    page_info, missed = await self._history(channel, anchor)
+                    page_info, missed, anchor_missing = await self._history(
+                        channel, anchor
+                    )
+                    if anchor_missing:
+                        self.ctx.logger.warning(
+                            "simplexchat lost the history anchor %s in %s:"
+                            " recovering with a bounded rescan",
+                            anchor,
+                            channel,
+                        )
+                        await self._rescan_missing_anchor(
+                            channel, page_info, missed, establishing=establishing
+                        )
+                        # The rescan owns the surviving plan above its stop
+                        # bound: it re-derived every page newer than the
+                        # failed anchor and replayed them oldest-first, and
+                        # pages older than it were already replayed. Ending
+                        # the walk keeps one ordering decision — no admitted
+                        # row lands after newer work this restart; anything
+                        # the rescan's bound excluded re-enters the next
+                        # restart's discovery under fresh anchors.
+                        break
                     self._validate_conversation(page_info, channel)
-                    admitted = []
-                    created_ids: list[int] = []
-                    sealed: list[tuple[int, str]] = []
-                    # The controller can apply queued work between this read
-                    # and the discovery read that scheduled the page: every
-                    # re-read row re-classifies under the same gate, so a row
-                    # that gained a deletion marker in between can neither
-                    # admit an actorless deletion nor bypass attribution.
-                    replay_created: set[int] = set()
-                    skips: list[tuple[int, str]] = []
-                    replay_rows = []
-                    for row in missed:
-                        kind = codec.mutation_kind(row["meta"])
-                        if kind == "deleted" and not self._recoverable_moderation(
-                            inbox, channel, row["meta"], page_info, replay_created
-                        ):
-                            self._record_history_deletion_skip(
-                                inbox,
-                                channel,
-                                row["meta"]["itemId"],
-                                skips,
-                            )
-                            continue
-                        replay_rows.append(row)
-                    if skips:
-                        inbox.mutation_admitted_many(channel, skips, consume_item=False)
-                    for row in replay_rows:
-                        try:
-                            item_id = await self._ingest(
-                                page_info,
-                                row,
-                                "recovered",
-                                checkpoint=False,
-                                seals=sealed,
-                                created_seals=created_ids,
-                            )
-                        except NativeItemVersionUnavailable:
-                            # An unverified lookup stays retryable, so the row
-                            # remains unsealed and the next restart's discovery
-                            # re-enters it. Startup must not abort on it.
-                            self.ctx.logger.warning(
-                                "simplexchat deferred the edit of item %s in %s:"
-                                " the version lookup did not verify",
-                                row["meta"]["itemId"],
-                                channel,
-                            )
-                            continue
-                        if item_id is not None:
-                            admitted.append(item_id)
-                            replay_created.update(created_ids)
-                    # Completed revisions and their consumed IDs seal in one
-                    # page transaction; a crash replays the page under the
-                    # same canonical UUIDs.
-                    inbox.admitted_many(channel, admitted, created=created_ids)
-                    inbox.mutation_admitted_many(channel, sealed, consume_item=True)
+                    await self._replay_page(
+                        channel,
+                        page_info,
+                        missed,
+                        establishing=establishing,
+                        scheduled_created=missed_created.get(anchor),
+                    )
                 if not initialized:
                     # A first-use baseline is itself the mutation boundary:
                     # the revisions it could not seal stay for later
@@ -495,6 +557,7 @@ class SimplexChatAdapter(AdapterContract):
         later restarts see the recorded ``deleted`` revision and stay
         silent.
         """
+        self._drop_pending_edit_on_deletion(inbox, channel, item_id)
         if inbox.mutation_seen(channel, item_id, "deleted"):
             return
         self.recovery_deletion_skips += 1
@@ -505,6 +568,303 @@ class SimplexChatAdapter(AdapterContract):
             channel,
         )
         seals.append((item_id, "deleted"))
+
+    def _drop_pending_edit_on_deletion(
+        self, inbox: InboxLedger, channel: str, item_id: int
+    ) -> None:
+        """Retire one deletion-shaped row's pending edit with evidence.
+
+        A deletion-shaped row ends the item's unadmitted pending edit:
+        admitted and unattributable deletions alike retire it, so no row
+        survives to retry an edit body the deleted item can no longer
+        carry. The drop is counted, surfaced in diagnostics and logged,
+        never silent.
+        """
+        if inbox.pending_edit(channel, item_id) is None:
+            return
+        inbox.pending_edit_clear(channel, item_id)
+        self.pending_edit_drops += 1
+        self.ctx.logger.warning(
+            "simplexchat dropped the pending edit of item %s in %s:"
+            " the item's row is deletion-shaped",
+            item_id,
+            channel,
+        )
+
+    async def _replay_page(
+        self,
+        channel: str,
+        page_info: Mapping[str, Any],
+        rows: list[Mapping[str, Any]],
+        *,
+        establishing: bool,
+        scheduled_created: set[int] | None = None,
+    ) -> None:
+        """Replay one recovered page's rows and commit its ledger writes.
+
+        The controller can apply queued work between the read that
+        scheduled the page and this re-read: every row re-classifies under
+        the same gate, so a row that gained a deletion marker in between
+        can neither admit an actorless deletion nor bypass attribution.
+        Under an open upgrade boundary the page replays baseline-only:
+        created rows admit through the batch with their created evidence,
+        deletion rows seal without admitting exactly like a first-use
+        baseline, and edit-shaped rows stay with the boundary pass that
+        already sealed them — unless ``scheduled_created`` carries the
+        walk's created decision for the item, in which case the edit that
+        landed between the scheduling read and this one resolves the
+        newest body and the row admits as the created message the walk
+        scheduled it as.
+
+        The page's seal retires the pending resolutions it admitted: each
+        just-sealed edit re-resolves once so a newer unsealed native
+        revision admits in the same restart, while an unverified lookup
+        stays retryable through the next restart's discovery.
+        """
+        codec = self.codec
+        inbox = self.inbox
+        if codec is None or inbox is None:
+            raise AdapterPermanentError("SimpleX ingress is not started")
+        admitted: list[int] = []
+        created_ids: list[int] = []
+        sealed: list[tuple[int, str]] = []
+        replay_created: set[int] = set()
+        skips: list[tuple[int, str]] = []
+        replay_rows: list[Mapping[str, Any]] = []
+        sealed_pending: list[tuple[int, Mapping[str, Any]]] = []
+        carried: set[int] = set()
+        for row in rows:
+            kind = codec.mutation_kind(row["meta"])
+            if kind == "deleted":
+                if not self._recoverable_moderation(
+                    inbox, channel, row["meta"], page_info, replay_created
+                ):
+                    self._record_history_deletion_skip(
+                        inbox, channel, row["meta"]["itemId"], skips
+                    )
+                    continue
+                if establishing:
+                    # A moderation the attribution gate accepts is still
+                    # pre-boundary history: it seals without an event, and
+                    # the closed boundary admits later deletions normally.
+                    # A deletion-shaped row retires any pending edit with
+                    # evidence here too, matching the live and replay paths.
+                    self._drop_pending_edit_on_deletion(
+                        inbox, channel, row["meta"]["itemId"]
+                    )
+                    if not inbox.mutation_seen(
+                        channel, row["meta"]["itemId"], "deleted"
+                    ):
+                        skips.append((row["meta"]["itemId"], "deleted"))
+                    continue
+                replay_rows.append(row)
+                continue
+            if establishing and kind is not None:
+                if (
+                    scheduled_created is not None
+                    and row["meta"]["itemId"] in scheduled_created
+                ):
+                    # The upgrade walk scheduled this item's creation; the
+                    # store re-read edit-shaped after an edit landed between
+                    # the scheduling read and this one. The carried decision
+                    # resolves the newest body and admits the created
+                    # message the walk scheduled instead of dropping it
+                    # silently while the boundary closes.
+                    carried.add(row["meta"]["itemId"])
+                else:
+                    # The boundary pass sealed the page's edit-shaped rows
+                    # already; the establishing replay admits created rows
+                    # only.
+                    continue
+            replay_rows.append(row)
+        if skips:
+            inbox.mutation_admitted_many(channel, skips, consume_item=False)
+        for row in replay_rows:
+            had_pending = (
+                codec.mutation_kind(row["meta"]) == "edited"
+                and inbox.pending_edit(channel, row["meta"]["itemId"]) is not None
+            )
+            try:
+                item_id = await self._ingest(
+                    page_info,
+                    row,
+                    "recovered",
+                    checkpoint=False,
+                    seals=sealed,
+                    created_seals=created_ids,
+                    carry_created=row["meta"]["itemId"] in carried,
+                )
+            except NativeItemVersionUnavailable:
+                # An unverified lookup stays retryable, so the row
+                # remains unsealed and the next restart's discovery
+                # re-enters it. Startup must not abort on it.
+                self.ctx.logger.warning(
+                    "simplexchat deferred the edit of item %s in %s:"
+                    " the version lookup did not verify",
+                    row["meta"]["itemId"],
+                    channel,
+                )
+                continue
+            if item_id is not None:
+                admitted.append(item_id)
+                replay_created.update(created_ids)
+                if had_pending:
+                    sealed_pending.append((item_id, row))
+        # Completed revisions and their consumed IDs seal in one
+        # page transaction; a crash replays the page under the
+        # same canonical UUIDs.
+        inbox.admitted_many(channel, admitted, created=created_ids)
+        inbox.mutation_admitted_many(channel, sealed, consume_item=True)
+        # The page's seal retired the pending rows it admitted: a newer
+        # unsealed native revision must not wait for the next restart, so
+        # each just-sealed item re-resolves once here and admits under the
+        # per-record transaction like live ingress. An unverified lookup
+        # stays retryable through the next restart's discovery.
+        for pending_item, pending_row in sealed_pending:
+            try:
+                await self._ingest(
+                    page_info,
+                    pending_row,
+                    "recovered",
+                    checkpoint=False,
+                )
+            except NativeItemVersionUnavailable:
+                self.ctx.logger.warning(
+                    "simplexchat deferred the edit of item %s in %s:"
+                    " the version lookup did not verify",
+                    pending_item,
+                    channel,
+                )
+                continue
+
+    def _rescan_schedulable(
+        self,
+        channel: str,
+        rows: list[Mapping[str, Any]],
+        *,
+        info: Mapping[str, Any],
+        establishing: bool,
+    ) -> bool:
+        """Whether the discovery pass would have scheduled this page.
+
+        The rescan walk continues only through pages that carry
+        recoverable work under the predicate the discovery walk scheduled
+        them with: a created row the ledger never admitted, or — once the
+        boundary is established — a mutation row, with deletion rows
+        excluded exactly where discovery excludes them, when the
+        attribution gate cannot call the deletion recoverable. A
+        deletion-only page therefore ends the walk instead of sending it
+        past the documented stop bound.
+        """
+        codec = self.codec
+        inbox = self.inbox
+        if codec is None or inbox is None:
+            raise AdapterPermanentError("SimpleX ingress is not started")
+        for row in rows:
+            kind = codec.mutation_kind(row["meta"])
+            if establishing:
+                if kind is None and not inbox.contains(channel, row["meta"]["itemId"]):
+                    return True
+            elif kind is None:
+                if not inbox.contains(channel, row["meta"]["itemId"]):
+                    return True
+            elif kind == "deleted" and not self._recoverable_moderation(
+                inbox, channel, row["meta"], info
+            ):
+                continue
+            else:
+                return True
+        return False
+
+    async def _rescan_missing_anchor(
+        self,
+        channel: str,
+        page_info: Mapping[str, Any],
+        newest_rows: list[Mapping[str, Any]],
+        *,
+        establishing: bool,
+    ) -> None:
+        """Recover a replay page whose ``before`` anchor the store lost.
+
+        A hard deletion removed the anchor row between the discovery read
+        and the re-read, so the page's own anchor is unreadable. The typed
+        outcome carries the newest page instead; the walk re-reads older
+        pages from it while the retained-ID ledger and the sealed
+        revisions deduplicate every known row, and stops at the first page
+        the discovery pass would not have scheduled — deeper rows re-enter
+        the next restart's discovery under freshly derived anchors, so the
+        rescan never degrades into a catch-all history walk. A second
+        missing anchor ends the walk the same way. The derived pages
+        replay oldest-first, the cross-page order the discovery pass's own
+        replay uses.
+
+        The walk retains page anchors only, never the walked pages'
+        payloads: it derives the replacement anchors first, then re-reads
+        one bounded page at a time oldest-first and replays it before
+        reading the next — the recovery contract the discovery replay
+        already follows. A replacement page whose own anchor dies before
+        its re-read logs the loss and defers to the next restart's
+        discovery instead of reading past it.
+        """
+        # The walk derives the bounded replacement anchors first and the
+        # replay re-reads the pages oldest-first, the same cross-page
+        # order the discovery pass replays missed pages in: a page's own
+        # admissions never influence another page's scheduling decision,
+        # and an older page's created evidence is admitted before a newer
+        # page replays against it.
+        codec = self.codec
+        inbox = self.inbox
+        if codec is None or inbox is None:
+            raise AdapterPermanentError("SimpleX ingress is not started")
+        anchors: list[int | None] = []
+        created_by_anchor: dict[int | None, set[int]] = {}
+        rescan_anchors: set[int] = set()
+        before: int | None = None
+        while True:
+            self._validate_conversation(page_info, channel)
+            # Every page decides on the pre-replay ledger state, and the
+            # discovery pass's own scheduling predicate bounds the walk.
+            if not self._rescan_schedulable(
+                channel, newest_rows, info=page_info, establishing=establishing
+            ):
+                break
+            anchors.append(before)
+            if establishing:
+                created = {
+                    row["meta"]["itemId"]
+                    for row in newest_rows
+                    if codec.mutation_kind(row["meta"]) is None
+                    and not inbox.contains(channel, row["meta"]["itemId"])
+                }
+                if created:
+                    created_by_anchor[before] = created
+            if len(newest_rows) < 64:
+                break
+            before = newest_rows[0]["meta"]["itemId"]
+            if before in rescan_anchors:
+                break
+            rescan_anchors.add(before)
+            page_info, newest_rows, missing = await self._history(channel, before)
+            if missing:
+                break
+        for anchor in reversed(anchors):
+            page_info, rows, missing = await self._history(channel, anchor)
+            if missing:
+                self.ctx.logger.warning(
+                    "simplexchat lost the rescan anchor %s in %s:"
+                    " deferring its page to the next restart",
+                    anchor,
+                    channel,
+                )
+                continue
+            self._validate_conversation(page_info, channel)
+            await self._replay_page(
+                channel,
+                page_info,
+                rows,
+                establishing=establishing,
+                scheduled_created=created_by_anchor.get(anchor),
+            )
 
     async def _baseline_revision(self, channel: str, item_id: int) -> str | None:
         """Resolve one baseline edit row's revision without admitting it.
@@ -583,7 +943,14 @@ class SimplexChatAdapter(AdapterContract):
 
     async def _history(
         self, channel: str, before: int | None, *, count: int = 64
-    ) -> tuple[Mapping[str, Any], list[Mapping[str, Any]]]:
+    ) -> tuple[Mapping[str, Any], list[Mapping[str, Any]], bool]:
+        """Read one history page; a lost ``before`` anchor reports itself.
+
+        The typed ``anchor_missing`` outcome carries the newest page: the
+        store failed the anchor read because a hard deletion removed the
+        anchor row, and the caller re-derives its walk from the page it
+        receives. Any other malformed response stays a permanent error.
+        """
         kind, number = self.config.destination(channel)
         session = self.session
         if session is None:
@@ -591,10 +958,13 @@ class SimplexChatAdapter(AdapterContract):
         result = await session.call(
             "history", chat_type=kind, chat_id=number, before=before, count=count
         )
-        if (
-            not isinstance(result, Mapping)
-            or not isinstance(result.get("chatInfo"), Mapping)
-            or not isinstance(result.get("chatItems"), list)
+        if not isinstance(result, Mapping):
+            raise AdapterPermanentError("Malformed SimpleX history response")
+        anchor_missing = result.get("anchor") == "missing"
+        if anchor_missing and before is None:
+            raise AdapterPermanentError("Malformed SimpleX history response")
+        if not isinstance(result.get("chatInfo"), Mapping) or not isinstance(
+            result.get("chatItems"), list
         ):
             raise AdapterPermanentError("Malformed SimpleX history response")
         # Every surviving row is a Mapping: the ID validation below rejects
@@ -617,7 +987,7 @@ class SimplexChatAdapter(AdapterContract):
         ):
             raise AdapterPermanentError("Malformed SimpleX history item IDs")
         chat_info: Mapping[str, Any] = result["chatInfo"]
-        return chat_info, rows
+        return chat_info, rows, anchor_missing
 
     async def _ingest(
         self,
@@ -629,6 +999,7 @@ class SimplexChatAdapter(AdapterContract):
         edit: _EditResolution | None = None,
         seals: list[tuple[int, str]] | None = None,
         created_seals: list[int] | None = None,
+        carry_created: bool = False,
     ) -> int | None:
         codec = self.codec
         inbox = self.inbox
@@ -646,7 +1017,40 @@ class SimplexChatAdapter(AdapterContract):
             raise AdapterPermanentError("Malformed SimpleX event item ID")
         kind = codec.mutation_kind(meta) if isinstance(meta, Mapping) else None
         version: Mapping[str, Any] | None = None
-        if kind == "edited":
+        # A carried creation only applies to an edit-shaped row: the walk
+        # scheduled the item as a new message and the store re-read it
+        # edit-shaped before the replay.
+        carry_created = carry_created and kind == "edited"
+        if carry_created:
+            # The recovery walk scheduled this item's creation and the
+            # store re-read edit-shaped before the replay: resolve the
+            # newest body and admit the created message the walk decided
+            # this item was, with the same retryable outcome an
+            # unresolved edit keeps. The eligibility gate matches the edit
+            # path's: an ineligible row must not reach the version lookup,
+            # whose unverified outcome would strand live admission behind
+            # a row no version can fix.
+            if not codec.edit_eligible(info, row):
+                return None
+            resolved = await self._latest_item_version(channel, item_id)
+            if resolved is None:
+                # Terminal absence ends the carried creation the way an
+                # absent edit ends: no retry can resolve a body for it.
+                self.absent_edit_drops += 1
+                self.ctx.logger.warning(
+                    "simplexchat dropped the carried creation of item %s in %s:"
+                    " the native item is terminally absent",
+                    item_id,
+                    channel,
+                )
+                return None
+            version_id, version = resolved
+            # The carried row's replay safety is the created-admission
+            # ledger, not the edit revision: the message admits as created
+            # and the resolved body's own edit replays under its revision
+            # in a later pass.
+            revision = None
+        elif kind == "edited":
             if not codec.edit_eligible(info, row):
                 # Ineligible rows can never decode as message.edited, so
                 # they must not reach the version lookup: an unverified
@@ -658,40 +1062,64 @@ class SimplexChatAdapter(AdapterContract):
                 # attempt; re-resolving could advance it past the version
                 # whose admission failed and change the canonical UUID.
                 version_id, version = edit.version_id, edit.version
-            elif (pending := inbox.pending_edit(channel, item_id)) is not None:
-                # A previous attempt resolved this edit and failed before
-                # its revision sealed: the durable resolution retries the
-                # same version — and canonical UUID — instead of advancing
-                # to a newer native revision.
-                version_id, version = pending
-                if edit is not None:
-                    edit.version_id, edit.version = version_id, version
             else:
-                resolved = await self._latest_item_version(channel, item_id)
-                if resolved is None:
-                    # Terminal absence is final: the native item is gone or its
-                    # deleted/moderated row holds no version rows, so no retry
-                    # can ever resolve this stale edit. Drop it with evidence
-                    # instead of pinning the ingress loop on it forever.
-                    self.absent_edit_drops += 1
-                    self.ctx.logger.warning(
-                        "simplexchat dropped the edit of item %s in %s: the native"
-                        " item is terminally absent",
-                        item_id,
-                        channel,
-                    )
-                    return None
-                version_id, version = resolved
-                # The resolution commits to the record and to the durable
-                # pending row before the admission attempt: a failed
-                # admission — in this process or after a restart — retries
-                # this exact version, and only a sealed admission retires
-                # the holder.
-                if edit is not None:
-                    edit.version_id, edit.version = version_id, version
-                inbox.pending_edit_put(channel, item_id, version_id, version)
+                pending = inbox.pending_edit(channel, item_id)
+                if pending is not None and inbox.mutation_seen(
+                    channel, item_id, f"edited:v{pending[0]}"
+                ):
+                    # The stored revision sealed elsewhere, so the row is
+                    # stale: an attempt under it drops at the revision
+                    # guard forever, restart included. Drop the row and
+                    # resolve the native store afresh — a newer unsealed
+                    # revision still admits.
+                    inbox.pending_edit_clear(channel, item_id)
+                    pending = None
+                if pending is not None:
+                    # A previous attempt resolved this edit and failed
+                    # before its revision sealed: the durable resolution
+                    # retries the same version — and canonical UUID —
+                    # instead of advancing to a newer native revision.
+                    version_id, version = pending
+                    if edit is not None:
+                        edit.version_id, edit.version = version_id, version
+                else:
+                    resolved = await self._latest_item_version(channel, item_id)
+                    if resolved is None:
+                        # Terminal absence is final: the native item is gone or its
+                        # deleted/moderated row holds no version rows, so no retry
+                        # can ever resolve this stale edit. Drop it with evidence
+                        # instead of pinning the ingress loop on it forever.
+                        self.absent_edit_drops += 1
+                        self.ctx.logger.warning(
+                            "simplexchat dropped the edit of item %s in %s: the native"
+                            " item is terminally absent",
+                            item_id,
+                            channel,
+                        )
+                        return None
+                    version_id, version = resolved
+                    # A sealed revision never persists a pending row: the
+                    # replay that follows it stays a silent no-op instead of
+                    # leaving a poisoned row the next attempt drops at.
+                    if inbox.mutation_seen(channel, item_id, f"edited:v{version_id}"):
+                        return None
+                    # The resolution commits durably before it reaches the
+                    # record: a failed put retries the whole resolution
+                    # with nothing committed and no admission attempted,
+                    # and once the put lands, a failed admission — in this
+                    # process or after a restart — retries this exact
+                    # version, and only a sealed admission retires the
+                    # holder.
+                    inbox.pending_edit_put(channel, item_id, version_id, version)
+                    if edit is not None:
+                        edit.version_id, edit.version = version_id, version
             revision = f"edited:v{version_id}"
         elif kind == "deleted":
+            # A deletion-shaped row retires the item's pending edit with
+            # evidence, whether this row admits (a recovered moderation, a
+            # live remote deletion) or skips sealing: the unadmitted edit
+            # body is lost to the deletion either way, never stranded.
+            self._drop_pending_edit_on_deletion(inbox, channel, item_id)
             revision = "deleted"
         else:
             revision = None
@@ -704,9 +1132,11 @@ class SimplexChatAdapter(AdapterContract):
                 return None
         elif inbox.contains(channel, item_id):
             return None
-        if event := codec.decode(info, row, version=version):
+        if event := codec.decode(
+            info, row, version=version, created_replay=carry_created
+        ):
             await ctx.admit_inbound(event, provenance)
-            if kind is None:
+            if kind is None or carry_created:
                 # Created-admission evidence: only a decoded, admitted
                 # message.created proves prior visibility. Codec-excluded
                 # rows and baseline-suppressed history stay processed IDs
@@ -742,10 +1172,11 @@ class SimplexChatAdapter(AdapterContract):
         Edit admission revisions key on this monotonic id and the edit body
         comes from the same row, so key and body must resolve from one
         snapshot: the worker's typed item-info read returns the verified
-        rows and the max-id row's ``msgContent`` is the only edit body
-        source, and the resolved row must carry the fields decode needs —
-        a ``msgContent`` body and a parseable ``itemVersionTs`` — or the
-        lookup refuses it: resolving a row the codec would reject would
+        newest (max-id) row alone and that row's ``msgContent`` is the
+        only edit body source, and the resolved row must carry the fields
+        decode needs — a ``msgContent`` body whose ``type`` is a string
+        and a parseable ``itemVersionTs`` — or the lookup refuses it:
+        resolving a row the codec would reject would
         seal its revision without an event and suppress a later complete
         lookup. A well-formed non-text version is not malformed: it
         resolves and the caller consumes it without an event. A
@@ -762,14 +1193,20 @@ class SimplexChatAdapter(AdapterContract):
             raise SessionError("SimpleX session is unavailable")
         try:
             result = await session.call(
-                "item_versions", chat_type=kind, chat_id=number, item_id=item_id
+                "item_versions",
+                chat_type=kind,
+                chat_id=number,
+                item_id=item_id,
+                contained_deadline=True,
             )
         except SessionError as exc:
             # A session deadline or an unreadable result line on this lookup
             # is recoverable in both ingress paths: no verified answer was
             # produced, so the edit stays retryable — deferred at startup,
             # degraded in live ingress — instead of aborting startup or
-            # stopping the native owner. Restart discovery recovers it.
+            # stopping the native owner. This read-only idempotent call
+            # carries the session's contained deadline, so the same session
+            # survives to serve the retry. Restart discovery recovers it.
             raise NativeItemVersionUnavailable(
                 "SimpleX item version lookup failed inside the session"
             ) from exc
@@ -784,33 +1221,24 @@ class SimplexChatAdapter(AdapterContract):
             raise NativeItemVersionUnavailable(
                 "SimpleX item version lookup did not verify the item"
             )
-        rows = result.get("versions")
-        if not isinstance(rows, list) or not rows:
+        row = result.get("version")
+        version_id = row.get("chatItemVersionId") if isinstance(row, Mapping) else None
+        if type(version_id) is not int or not 1 <= version_id <= 2**63 - 1:
             raise NativeItemVersionUnavailable(
                 "SimpleX item version rows lack usable version ids"
             )
-        latest: tuple[int, Mapping[str, Any]] | None = None
-        for row in rows:
-            version_id = (
-                row.get("chatItemVersionId") if isinstance(row, Mapping) else None
-            )
-            if type(version_id) is not int or not 1 <= version_id <= 2**63 - 1:
-                raise NativeItemVersionUnavailable(
-                    "SimpleX item version rows lack usable version ids"
-                )
-            if latest is None or version_id > latest[0]:
-                latest = (version_id, row)
-        version_id, row = latest
         content = row.get("msgContent")
         if (
             not isinstance(content, Mapping)
+            or not isinstance(content.get("type"), str)
             or _event_timestamp(row.get("itemVersionTs")) is None
             or (
                 content.get("type") == "text"
                 and not isinstance(content.get("text"), str)
             )
         ):
-            # A text-typed version without a string text field is the row
+            # A version body without a string type discriminator, or a
+            # text-typed version without a string text field, is a row
             # shape the codec would reject: resolving and sealing it would
             # suppress the later complete lookup of the same version. A
             # well-formed non-text version stays usable and consumes the
@@ -826,17 +1254,38 @@ class SimplexChatAdapter(AdapterContract):
         if session is None:
             raise SessionError("SimpleX session is unavailable")
         pending: list[tuple[Any, _EditResolution]] = []
+        admission_blocked = False
         while True:
             session.wake.clear()
             try:
-                if not pending:
+                # The native queue drains every cycle, deferrals included:
+                # a head edit held for an unverified lookup must not stop
+                # the worker's bounded event buffer from emptying. A
+                # generic admission failure instead holds backpressure
+                # until the blocked head retries, so repeated failures
+                # cannot grow pending without bound.
+                if not pending or not admission_blocked:
+                    admission_blocked = False
                     records = await session.call("events")
                     if not isinstance(records, list):
                         raise AdapterPermanentError("Malformed SimpleX event batch")
                     # Every record carries its own resolution holder, so a
                     # retried record reuses its resolved edit while later
                     # edits resolve as separate revisions.
-                    pending = [(record, _EditResolution()) for record in records]
+                    pending.extend((record, _EditResolution()) for record in records)
+                    if len(pending) > _PENDING_ADMISSION_LIMIT:
+                        # A deferral drains one head retry per cycle, so a
+                        # sustained unverified stream can outpace the drop
+                        # bound and grow the combined buffer without
+                        # limit — the native queue's own guard cannot see
+                        # memory this side of the drain. The bound
+                        # restarts the owner through the permanent-failure
+                        # path, and restart discovery recovers the
+                        # unsealed rows.
+                        raise AdapterPermanentError(
+                            "SimpleX pending admission buffer exceeded its bound"
+                        )
+                deferred: set[int] = set()
                 while pending:
                     record, edit = pending[0]
                     if (
@@ -845,11 +1294,32 @@ class SimplexChatAdapter(AdapterContract):
                         or not isinstance(record.get("chatItem"), Mapping)
                     ):
                         raise AdapterPermanentError("Malformed SimpleX event record")
-                    await self._ingest(
-                        record["chatInfo"], record["chatItem"], "live", edit=edit
-                    )
+                    item_id = _record_item_id(record)
+                    if item_id is not None and item_id in deferred:
+                        # This cycle retried the deferred edit at the head;
+                        # the poll wait yields and the next cycle re-enters
+                        # it before later records.
+                        break
+                    try:
+                        await self._ingest(
+                            record["chatInfo"], record["chatItem"], "live", edit=edit
+                        )
+                    except NativeItemVersionUnavailable:
+                        # The unverified record stays retryable without
+                        # pinning the queue on it: unrelated records pass
+                        # the deferred edit, its item's records stay behind
+                        # it, and the deferral itself is bounded.
+                        self.admission_failures += 1
+                        self._set_state("degraded", epoch=epoch)
+                        admission_blocked = False
+                        self._defer_unverified_head(pending)
+                        if item_id is not None:
+                            deferred.add(item_id)
+                        continue
                     pending.pop(0)
-                self._set_state("healthy", epoch=epoch)
+                    admission_blocked = False
+                if not pending:
+                    self._set_state("healthy", epoch=epoch)
             except (SessionError, AdapterPermanentError):
                 self._set_state("failed", epoch=epoch)
                 await session.stop()
@@ -859,6 +1329,7 @@ class SimplexChatAdapter(AdapterContract):
                     self._set_state("failed", epoch=epoch)
                 raise
             except Exception:
+                admission_blocked = True
                 self.admission_failures += 1
                 self._set_state("degraded", epoch=epoch)
             try:
@@ -867,6 +1338,40 @@ class SimplexChatAdapter(AdapterContract):
                 )
             except TimeoutError:
                 pass
+
+    def _defer_unverified_head(
+        self, pending: list[tuple[Any, _EditResolution]]
+    ) -> None:
+        """Re-enqueue an unverified head edit behind the batch, its item with it.
+
+        The record keeps its resolution holder and moves to the queue's
+        tail together with every later record of the same item, so
+        unrelated records pass the deferred edit while an item's own
+        mutations keep their native order behind it. Past the deferral
+        limit the record drops with evidence instead of retrying
+        forever: the revision stays unsealed, so restart discovery
+        re-enters the row once the lookup can verify.
+        """
+        record, edit = pending.pop(0)
+        item_id = _record_item_id(record)
+        edit.deferrals += 1
+        if edit.deferrals > _UNVERIFIED_EDIT_DEFERRAL_LIMIT:
+            self.unverified_edit_drops += 1
+            self.ctx.logger.warning(
+                "simplexchat dropped the edit of item %s in %s: the version"
+                " lookup stayed unverified past %d deferrals",
+                item_id,
+                chat_channel(record["chatInfo"]),
+                _UNVERIFIED_EDIT_DEFERRAL_LIMIT,
+            )
+            return
+        group = [(record, edit)]
+        if item_id is not None:
+            rest: list[tuple[Any, _EditResolution]] = []
+            for entry in pending:
+                (group if _record_item_id(entry[0]) == item_id else rest).append(entry)
+            pending[:] = rest
+        pending.extend(group)
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         kind, number, text, reply_ref, fallback_text = validate_payload(
@@ -1071,5 +1576,7 @@ class SimplexChatAdapter(AdapterContract):
             "configured_conversations": len(self.config.chats),
             "admission_failures": self.admission_failures,
             "absent_edit_drops": self.absent_edit_drops,
+            "unverified_edit_drops": self.unverified_edit_drops,
             "recovery_deletion_skips": self.recovery_deletion_skips,
+            "pending_edit_drops": self.pending_edit_drops,
         }
