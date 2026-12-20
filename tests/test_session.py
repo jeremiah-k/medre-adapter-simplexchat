@@ -116,14 +116,18 @@ async def test_oversized_result_line_fails_the_call_and_keeps_the_session(
     session = SimplexChatSession(config)
     await session.start()
     process = session.process
-    with pytest.raises(SessionError, match="unreadable"):
-        await session.call("item_versions", chat_type="group", chat_id=1, item_id=5)
-    assert process.returncode is None
-    assert not session.failed
-    # The surviving reader still serves the session's later commands.
-    assert await session.call("start") is True
-    assert process.returncode is None
-    await session.stop()
+    try:
+        with pytest.raises(SessionError, match="unreadable"):
+            await session.call("item_versions", chat_type="group", chat_id=1, item_id=5)
+        assert process.returncode is None
+        assert not session.failed
+        # The surviving reader still serves the session's later commands.
+        assert await session.call("start") is True
+        assert process.returncode is None
+    finally:
+        # A failed assertion must not leak the live worker or its profile
+        # lease; stopping releases both.
+        await session.stop()
 
 
 async def test_contained_lookup_deadline_ignores_the_late_reply_and_keeps_the_session(
