@@ -551,18 +551,26 @@ async def test_live_edit_admits_mutation_once_and_keeps_created_ledger(config, c
         session.incoming(item(7))
         await wait_until(lambda: ctx.admit_inbound.await_count == 1)
         assert ctx.admit_inbound.call_args.args[0].event_kind == "message.created"
+        # The native store carries the edit as version 12 over the original
+        # version 7; the admitted mutation resolves its key and body from
+        # that store snapshot, not from the feed row.
+        session.versions[7] = [
+            version(7, "Hello <SimpleX> & 世界"),
+            version(12, "Edited body"),
+        ]
         session.incoming(edited_item(7))
         await wait_until(lambda: ctx.admit_inbound.await_count == 2)
         event = ctx.admit_inbound.call_args.args[0]
         assert event.event_kind == "message.edited"
+        assert event.payload == {"body": "Edited body"}
         assert (
             event.relations[0].target_native_ref.native_message_id
             == "profile-uuid:user:1:group:1:item:7"
         )
-        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v7")
+        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v12")
         assert ctx.admit_inbound.call_args.args[1] == "live"
         assert adapter.inbox.contains("group:1", 7)
-        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v7")
+        assert adapter.inbox.mutation_seen("group:1", 7, "edited:v12")
         # A read bump of chat_items.updated_at (the native client stamps it
         # on reads) cannot manufacture a second revision: itemVersions stay
         # put, so the replayed row dedups under the same version key.
@@ -988,18 +996,17 @@ async def test_edit_body_comes_from_the_max_version_row_not_the_feed_row(
         assert event.event_kind == "message.edited"
         assert event.payload == {"body": "Latest"}
         assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v12")
-        # The later feed row for v12 dedups; the next version admits once.
+        # The later feed row for v12 dedups once it drains: processed
+        # against the store that still stops at v12, the sealed revision
+        # cannot admit again. The store advances to v15 only after that
+        # processing, so the dedup never races the store's next version.
         session.incoming(
             edited_item(7, text="Latest", updated_at="2026-12-18T00:00:00Z")
         )
-        session.versions[7].append(version(15, "Second"))
-        session.incoming(edited_item(7, text="Latest"))
-        await wait_until(lambda: ctx.admit_inbound.await_count == 3)
-        event = ctx.admit_inbound.call_args.args[0]
-        assert event.payload == {"body": "Second"}
-        assert event.source_native_ref.native_message_id.endswith(":item:7:edited:v15")
         await wait_until(lambda: not session.events)
-        assert ctx.admit_inbound.await_count == 3
+        assert ctx.admit_inbound.await_count == 2
+        assert [row["chatItemVersionId"] for row in session.versions[7]] == [7, 12]
+        session.versions[7].append(version(15, "Second"))
     finally:
         await adapter.stop()
 
