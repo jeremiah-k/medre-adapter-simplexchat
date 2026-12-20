@@ -665,21 +665,26 @@ class SimplexChatAdapter(AdapterContract):
         the discovery pass would not have scheduled — deeper rows re-enter
         the next restart's discovery under freshly derived anchors, so the
         rescan never degrades into a catch-all history walk. A second
-        missing anchor ends the walk the same way.
+        missing anchor ends the walk the same way. The derived pages
+        replay oldest-first, the cross-page order the discovery pass's own
+        replay uses.
         """
+        # The walk derives the bounded replacement pages first and replays
+        # them oldest-first, the same cross-page order the discovery pass
+        # replays missed pages in: a page's own admissions never influence
+        # another page's scheduling decision, and an older page's created
+        # evidence is admitted before a newer page replays against it.
+        pages: list[tuple[Mapping[str, Any], list[Mapping[str, Any]]]] = []
         rescan_anchors: set[int] = set()
         while True:
             self._validate_conversation(page_info, channel)
-            # The walk decides on the pre-page ledger state — a page's own
-            # admissions must not make it look like the walk's end — and
-            # the discovery pass's own scheduling predicate bounds it.
+            # Every page decides on the pre-replay ledger state, and the
+            # discovery pass's own scheduling predicate bounds the walk.
             if not self._rescan_schedulable(
                 channel, newest_rows, info=page_info, establishing=establishing
             ):
                 break
-            await self._replay_page(
-                channel, page_info, newest_rows, establishing=establishing
-            )
+            pages.append((page_info, newest_rows))
             if len(newest_rows) < 64:
                 break
             before = newest_rows[0]["meta"]["itemId"]
@@ -689,6 +694,8 @@ class SimplexChatAdapter(AdapterContract):
             page_info, newest_rows, missing = await self._history(channel, before)
             if missing:
                 break
+        for page_info, rows in reversed(pages):
+            await self._replay_page(channel, page_info, rows, establishing=establishing)
 
     async def _baseline_revision(self, channel: str, item_id: int) -> str | None:
         """Resolve one baseline edit row's revision without admitting it.

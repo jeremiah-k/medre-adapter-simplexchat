@@ -169,6 +169,45 @@ async def test_missing_anchor_rescan_stops_at_a_deletion_only_page(config, conte
         await adapter.stop()
 
 
+async def test_missing_anchor_rescan_replays_pages_oldest_first(config, context):
+    """Missing-anchor recovery keeps the discovery replay's page order.
+
+    The discovery pass replays missed pages oldest-first; the bounded
+    rescan that replaces a lost anchor's page admits the same way, so the
+    older page's created evidence is admitted before the newer page's
+    rows replay instead of the newest page landing first.
+    """
+    ctx, _ = context
+    rows = [item(n) for n in range(1, 130)]
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await first.start(ctx)
+    try:
+        assert not ctx.admit_inbound.await_count
+        assert first.inbox.mutation_boundary("group:1")
+    finally:
+        await first.stop()
+    # An unseen create lands in the older page and another at the newest
+    # edge; the older page's anchor is hard-deleted between the discovery
+    # read and the replay re-read, so the rescan walks both pages.
+    rows.insert(40, item(200))
+    rows.append(item(140))
+    anchor = rows[-64]["meta"]["itemId"]
+    session = NativeSession(config, rows)
+    session.anchor_deletions = {anchor: 1}
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        order = [
+            call.args[0].source_native_ref.native_message_id.rsplit(":", 1)[-1]
+            for call in ctx.admit_inbound.call_args_list
+        ]
+        assert order == ["200", "140"]
+    finally:
+        await adapter.stop()
+
+
 async def test_missing_discovery_anchor_rewalks_from_the_newest_page(config, context):
     """A discovery read survives losing its own pagination anchor.
 
