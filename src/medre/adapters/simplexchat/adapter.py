@@ -663,14 +663,23 @@ class SimplexChatAdapter(AdapterContract):
         inbox.mutation_admitted_many(channel, sealed, consume_item=True)
 
     def _rescan_schedulable(
-        self, channel: str, rows: list[Mapping[str, Any]], *, establishing: bool
+        self,
+        channel: str,
+        rows: list[Mapping[str, Any]],
+        *,
+        info: Mapping[str, Any],
+        establishing: bool,
     ) -> bool:
         """Whether the discovery pass would have scheduled this page.
 
         The rescan walk continues only through pages that carry
         recoverable work under the predicate the discovery walk scheduled
         them with: a created row the ledger never admitted, or — once the
-        boundary is established — any mutation row.
+        boundary is established — a mutation row, with deletion rows
+        excluded exactly where discovery excludes them, when the
+        attribution gate cannot call the deletion recoverable. A
+        deletion-only page therefore ends the walk instead of sending it
+        past the documented stop bound.
         """
         codec = self.codec
         inbox = self.inbox
@@ -681,7 +690,14 @@ class SimplexChatAdapter(AdapterContract):
             if establishing:
                 if kind is None and not inbox.contains(channel, row["meta"]["itemId"]):
                     return True
-            elif kind is not None or not inbox.contains(channel, row["meta"]["itemId"]):
+            elif kind is None:
+                if not inbox.contains(channel, row["meta"]["itemId"]):
+                    return True
+            elif kind == "deleted" and not self._recoverable_moderation(
+                inbox, channel, row["meta"], info
+            ):
+                continue
+            else:
                 return True
         return False
 
@@ -712,7 +728,7 @@ class SimplexChatAdapter(AdapterContract):
             # admissions must not make it look like the walk's end — and
             # the discovery pass's own scheduling predicate bounds it.
             if not self._rescan_schedulable(
-                channel, newest_rows, establishing=establishing
+                channel, newest_rows, info=page_info, establishing=establishing
             ):
                 break
             await self._replay_page(

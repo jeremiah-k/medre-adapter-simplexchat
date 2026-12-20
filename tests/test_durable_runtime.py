@@ -112,6 +112,64 @@ async def test_missing_history_anchor_recovers_with_a_bounded_rescan(config, con
         await adapter.stop()
 
 
+async def test_missing_anchor_rescan_stops_at_a_deletion_only_page(config, context):
+    """The rescan walk bounds itself with discovery's own deletion gate.
+
+    Discovery schedules a page around an unattributable deletion only
+    when another row carries recoverable work, so a full-width
+    deletion-only page is never a replay page; the rescan predicate
+    applies the same attribution exclusion, and the walk stops there
+    instead of turning the page's rows into the next anchor and reading
+    one page deeper.
+    """
+    ctx, _ = context
+    seen = [item(n) for n in range(1, 128)]
+    first = SimplexChatAdapter(
+        config,
+        session_factory=lambda _: NativeSession(
+            config, seen + [item(n) for n in range(131, 194)]
+        ),
+    )
+    await first.start(ctx)
+    try:
+        assert not ctx.admit_inbound.await_count
+        assert first.inbox.mutation_boundary("group:1")
+    finally:
+        await first.stop()
+    # Four full pages, oldest first: seen rows, then a deletion-only page
+    # (a moderated marker no actor can be attributed to), then a page
+    # with an unseen create (300), then the newest page with another
+    # unseen create (320). The create page's anchor is hard-deleted
+    # between the discovery read and the replay re-read, so the rescan
+    # walks from the newest page down onto the deletion-only page.
+    deletion_page = [
+        deleted_item(number, deleted_type="moderated") for number in range(210, 274)
+    ]
+    create_page = [item(n) for n in range(65, 128)] + [item(300)]
+    newest_page = [item(n) for n in range(131, 194)] + [item(320)]
+    rows = seen[:64] + deletion_page + create_page + newest_page
+    anchor = rows[-64]["meta"]["itemId"]
+    session = NativeSession(config, rows)
+    session.anchor_deletions = {anchor: 1}
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        assert adapter.state == "healthy"
+        admitted = {
+            call.args[0].source_native_ref.native_message_id.rsplit(":", 1)[-1]
+            for call in ctx.admit_inbound.call_args_list
+        }
+        assert admitted == {"320", "300"}
+        # No read derives its anchor from the deletion-only page: the
+        # discovery scan walks past it under the page below's top row, and
+        # the rescan walk must stop there instead of turning its rows into
+        # the next anchor and reading one page deeper.
+        assert not any(call_args.get("before") == 273 for _, call_args in session.calls)
+        assert session.started
+    finally:
+        await adapter.stop()
+
+
 async def test_missing_discovery_anchor_rewalks_from_the_newest_page(config, context):
     """A discovery read survives losing its own pagination anchor.
 
