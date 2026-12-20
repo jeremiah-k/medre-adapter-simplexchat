@@ -326,6 +326,22 @@ class InboxLedger:
                 ),
             )
 
+    def pending_edit_clear(self, channel: str, item: int) -> None:
+        """Drop one pending edit resolution; the caller records the evidence.
+
+        A pending row is cleared when its stored revision sealed elsewhere
+        (a stale resolution can never admit) or when the item's row turned
+        deletion-shaped (a deletion ends the unadmitted edit). The clear is
+        its own transaction, so the retirement survives an admission
+        failure or a crash between the clear and the caller's next ledger
+        write.
+        """
+        with self.db:
+            self.db.execute(
+                "DELETE FROM pending_edits WHERE profile=? AND channel=? AND item=?",
+                (self.profile, channel, item),
+            )
+
     def _resolve_pending(self, channel: str, items: list[int]) -> None:
         self.db.executemany(
             "DELETE FROM pending_edits WHERE profile=? AND channel=? AND item=?",
