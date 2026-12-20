@@ -247,12 +247,12 @@ async def test_item_versions_lookup_verifies_identity():
             },
         }
 
-    versions = [{"chatItemVersionId": 3}, {"chatItemVersionId": 9}]
     api = FakeApi(item_info())
     verified = await chat_item_versions(
         api, user_id=1, chat_type="group", chat_id=1, item_id=20
     )
-    assert verified == {"outcome": "verified", "versions": versions}
+    # The verified reply carries exactly the newest row, never the list.
+    assert verified == {"outcome": "verified", "version": {"chatItemVersionId": 9}}
     assert api.commands == ["/_get item info #1 20"]
     # A failed read and every identity or shape mismatch stay unverified.
     unverified = [
@@ -301,7 +301,7 @@ async def test_item_versions_lookup_verifies_identity():
     }
     assert await chat_item_versions(
         direct, user_id=1, chat_type="direct", chat_id=4, item_id=20
-    ) == {"outcome": "verified", "versions": versions}
+    ) == {"outcome": "verified", "version": {"chatItemVersionId": 9}}
     assert direct.commands == ["/_get item info @4 20"]
     boolean_item = item_info(item_id=True)
     assert await chat_item_versions(

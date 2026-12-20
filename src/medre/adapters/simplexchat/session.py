@@ -34,6 +34,12 @@ class SimplexChatSession:
         self.lease: ProfileLease | None = None
         self.ready: asyncio.Future[Any] | None = None
         self.pending: dict[str, asyncio.Future[Any]] = {}
+        # Contained command ids whose late replies are still possible. The
+        # worker handles commands one at a time with no timeout around the
+        # native read, so a retired lookup can leave its read running
+        # while this lock is free; new non-contained work refuses instead
+        # of queueing behind it.
+        self.late_awaits: set[str] = set()
         self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
         self.stop_lock = asyncio.Lock()
@@ -122,21 +128,25 @@ class SimplexChatSession:
             ready = self.ready
             if stdout is None or ready is None:
                 raise SessionError("SimpleX session is unavailable")
+            oversized = False
             while True:
                 try:
-                    line = await stdout.readline()
-                except ValueError:
+                    line = await stdout.readuntil(b"\n")
+                except asyncio.LimitOverrunError as exc:
                     # A result line longer than the reader limit never
-                    # reached a command future; the stream reader discards
-                    # the oversized line and the worker and its stream
-                    # survive, so only the in-flight command fails. The
-                    # yield lets the stream feeder deliver the rest of the
-                    # discarded line or the next one.
-                    self._lose_result_line()
-                    await asyncio.sleep(0)
+                    # reached a command future. readuntil leaves the
+                    # buffer intact, so exactly the scanned prefix is
+                    # discarded and reading resumes inside the same frame:
+                    # one oversized frame fails one in-flight command, and
+                    # every line behind its newline stays dispatchable.
+                    if not oversized:
+                        self._lose_result_line()
+                        oversized = True
+                    await stdout.read(exc.consumed)
                     continue
-                if not line:
+                except asyncio.IncompleteReadError:
                     break
+                oversized = False
                 if not line.startswith(b"SXRPC "):
                     continue
                 try:
@@ -153,14 +163,29 @@ class SimplexChatSession:
                 elif record["kind"] == "wake":
                     self.wake.set()
                 elif record["kind"] == "result":
-                    future = self.pending.get(record.get("id"))
+                    command = record.get("id")
+                    future = self.pending.get(command)
                     if future is not None and not future.done():
                         if "error" in record:
                             future.set_exception(
                                 SessionError("SimpleX native command rejected")
                             )
-                        else:
+                        elif "result" in record:
                             future.set_result(record["result"])
+                        else:
+                            # A result record without either payload is one
+                            # unreadable reply, not a failed worker: the
+                            # matching command fails recoverably and the
+                            # surviving stream keeps being read.
+                            future.set_exception(
+                                SessionError(
+                                    "SimpleX native result line was unreadable"
+                                )
+                            )
+                    elif isinstance(command, str):
+                        # A late reply for a retired contained command: the
+                        # worker's serial loop is free again.
+                        self.late_awaits.discard(command)
                 else:
                     raise SessionError("SimpleX native worker failed")
         except Exception:
@@ -189,7 +214,9 @@ class SimplexChatSession:
                     SessionError("SimpleX native result line was unreadable")
                 )
 
-    async def call(self, operation: str, **args: Any) -> Any:
+    async def call(
+        self, operation: str, *, contained_deadline: bool = False, **args: Any
+    ) -> Any:
         async with self.lock:
             if (
                 self.failed
@@ -197,6 +224,17 @@ class SimplexChatSession:
                 or self.process.returncode is not None
             ):
                 raise SessionUnavailable("SimpleX session is unavailable")
+            if self.late_awaits and not contained_deadline:
+                # A contained lookup retired its id and released this lock
+                # while the worker's serial command loop may still be
+                # blocked inside its native read. Non-contained work must
+                # not queue behind that read: a send that times out there
+                # would stop the owner and strand an uncertain handoff
+                # reservation a pre-write refusal releases cleanly
+                # instead.
+                raise SessionUnavailable(
+                    "SimpleX session awaits a contained command's late reply"
+                )
             command = uuid4().hex
             future = asyncio.get_running_loop().create_future()
             self.pending[command] = future
@@ -218,7 +256,24 @@ class SimplexChatSession:
                 asyncio.CancelledError,
                 BrokenPipeError,
                 ConnectionResetError,
-            ):
+            ) as exc:
+                if isinstance(exc, TimeoutError) and contained_deadline:
+                    # The contained deadline serves only the read-only,
+                    # idempotent item-version lookup: a late answer cannot
+                    # corrupt state, so the pending id is retired (its late
+                    # result line is ignored) and the owned worker keeps
+                    # running for the retry. The retired id joins
+                    # ``late_awaits`` until its reply is observed or lost:
+                    # the worker's serial command loop may still be blocked
+                    # inside the native read, so new non-contained calls
+                    # refuse before writing instead of queueing behind it.
+                    # Every other operation and every transport failure
+                    # keeps the abort-on-uncertain policy.
+                    self.pending.pop(command, None)
+                    self.late_awaits.add(command)
+                    raise SessionError(
+                        "SimpleX native command outcome is uncertain"
+                    ) from None
                 await self.stop()
                 task = asyncio.current_task()
                 if task is None or task.cancelling():
@@ -267,6 +322,7 @@ class SimplexChatSession:
         attempt. Closed sessions never signal a stale, potentially reused PID.
         """
         self.failed = True
+        self.late_awaits.clear()
         async with self.start_lock:
             async with self.stop_lock:
                 if self.closed:

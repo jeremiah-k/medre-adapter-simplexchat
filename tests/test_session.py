@@ -15,6 +15,7 @@ def stub_sdk(tmp_path, monkeypatch):
     path.mkdir()
     (path / "simplex_chat.py").write_text("""
 import asyncio
+import os
 class MigrationConfirmation:
     YES_UP = 1
 class SqliteDb:
@@ -22,8 +23,11 @@ class SqliteDb:
         self.key = key
 class ChatApi:
     started = False
+    ITEM_DELAY = float(os.environ.get("STUB_ITEM_DELAY", "0"))
+    ITEM_PAD = int(os.environ.get("STUB_ITEM_PAD", "0"))
     @classmethod
     async def init(cls, db, confirm):
+        cls._log_path = os.environ.get("STUB_COMMAND_LOG")
         if db.key == 'hang':
             await asyncio.Event().wait()
         if db.key == 'bad-user':
@@ -32,9 +36,23 @@ class ChatApi:
             cls.uid = 1
         return cls()
     async def send_chat_cmd(self, command):
+        log_path = getattr(ChatApi, "_log_path", None)
+        if log_path:
+            with open(log_path, "a") as handle:
+                handle.write(command + "\\n")
         if "item info" in command:
-            # An item whose version list exceeds the session reader's
-            # line limit: the response line cannot survive the pipe.
+            # The item lookup is steerable for the containment tests: the
+            # first reply can lag past the command deadline, and the reply
+            # row can exceed the session reader's line limit.
+            if ChatApi.ITEM_DELAY:
+                await asyncio.sleep(ChatApi.ITEM_DELAY)
+                ChatApi.ITEM_DELAY = 0.0
+            row = {
+                "chatItemVersionId": 5,
+                "msgContent": {"type": "text", "text": "body"},
+            }
+            if ChatApi.ITEM_PAD:
+                row["pad"] = "x" * ChatApi.ITEM_PAD
             return {
                 "type": "chatItemInfo",
                 "user": {"userId": 1},
@@ -45,7 +63,7 @@ class ChatApi:
                         "content": {"type": "rcvMsgContent"},
                     },
                 },
-                "chatItemInfo": {"itemVersions": [{"pad": "x" * (5 * 1024 * 1024)}]},
+                "chatItemInfo": {"itemVersions": [row]},
             }
         return {"type": "chatStarted" if "start" in command else "chatStopped"}
     async def api_get_active_user(self):
@@ -76,16 +94,20 @@ async def test_command_deadline_reaps_process_and_releases_lease(config, stub_sd
 
 
 async def test_oversized_result_line_fails_the_call_and_keeps_the_session(
-    config, stub_sdk
+    config, stub_sdk, monkeypatch
 ):
     """A result line past the reader limit fails one call, not the session.
 
-    The session reader discards the oversized line, fails the in-flight
-    command recoverably, and keeps reading: the worker survives and later
-    commands still work. No response-size cap or paging exists in the
-    pinned SDK's ``/_get item info`` surface, so the reader containment
-    is the boundary.
+    The reply is more than twice the reader limit, so the drain loops
+    across overruns: the reader discards exactly the scanned prefix, fails
+    the in-flight command recoverably once, and keeps reading until the
+    frame's newline — the worker survives and the next command's result
+    still dispatches. No response-size cap or paging exists in the pinned
+    SDK's ``/_get item info`` surface, so the reader containment is the
+    boundary for every reply, with one exception recorded 2026-12-19: the
+    worker shapes the itemVersions reply to the newest version row alone.
     """
+    monkeypatch.setenv("STUB_ITEM_PAD", str(9 * 1024 * 1024))
     session = SimplexChatSession(config)
     await session.start()
     process = session.process
@@ -94,9 +116,147 @@ async def test_oversized_result_line_fails_the_call_and_keeps_the_session(
     assert process.returncode is None
     assert not session.failed
     # The surviving reader still serves the session's later commands.
-    await session.call("start")
+    assert await session.call("start") is True
     assert process.returncode is None
     await session.stop()
+
+
+async def test_contained_lookup_deadline_ignores_the_late_reply_and_keeps_the_session(
+    config, stub_sdk, monkeypatch
+):
+    """A read-only lookup deadline retires its id without stopping the owner.
+
+    The item-versions lookup is idempotent, so its deadline raises
+    outcome-uncertain with the pending future popped: the late reply finds
+    no matching id and is ignored, the retry succeeds on the same session
+    and later events drain. A genuine disconnect still stops the loop for
+    every command.
+    """
+    from conftest import wait_until
+
+    monkeypatch.setenv("STUB_ITEM_DELAY", "1.5")
+    session = SimplexChatSession(replace(config, command_timeout_seconds=1.0))
+    await session.start()
+    process = session.process
+    try:
+        with pytest.raises(SessionError, match="uncertain"):
+            await session.call(
+                "item_versions",
+                chat_type="group",
+                chat_id=1,
+                item_id=5,
+                contained_deadline=True,
+            )
+        assert process.returncode is None
+        assert not session.failed
+        # The worker answers the first command after its deadline; the
+        # retired id makes that late line a no-op and the retry resolves.
+        result = await session.call(
+            "item_versions",
+            chat_type="group",
+            chat_id=1,
+            item_id=5,
+            contained_deadline=True,
+        )
+        assert result["outcome"] == "verified"
+        assert result["version"]["chatItemVersionId"] == 5
+        await wait_until(lambda: not session.pending)
+        # The surviving reader still drains native events.
+        assert await session.call("events") == []
+        # A genuine disconnect still stops the loop.
+        process.kill()
+        await process.wait()
+        await wait_until(lambda: session.failed)
+        with pytest.raises(SessionError, match="unavailable"):
+            await session.call("events")
+    finally:
+        await session.stop()
+
+
+async def test_send_refused_while_contained_lookup_awaits_its_late_reply(
+    config, stub_sdk, monkeypatch, tmp_path
+):
+    """Non-contained work refuses while a retired lookup's reply is due.
+
+    The worker handles commands one at a time and the SDK read has no
+    timeout, so a contained lookup deadline frees the session lock while
+    the worker may still be blocked inside the native read. A command
+    submitted there — a send whose deadline would then stop the owner and
+    strand an uncertain handoff reservation — refuses before any bytes
+    reach the worker instead, and the session serves commands again once
+    the late reply lands.
+    """
+    from conftest import wait_until
+
+    from medre.adapters.simplexchat.session import SessionUnavailable
+
+    command_log = tmp_path / "commands.log"
+    monkeypatch.setenv("STUB_COMMAND_LOG", str(command_log))
+    monkeypatch.setenv("STUB_ITEM_DELAY", "1.5")
+    session = SimplexChatSession(replace(config, command_timeout_seconds=1.0))
+    await session.start()
+    process = session.process
+    try:
+        with pytest.raises(SessionError, match="uncertain"):
+            await session.call(
+                "item_versions",
+                chat_type="group",
+                chat_id=1,
+                item_id=5,
+                contained_deadline=True,
+            )
+        assert process.returncode is None
+        assert not session.failed
+        assert session.late_awaits
+        # The send refuses before submission — no native command bytes
+        # carry it — so its handoff reservation could release cleanly.
+        with pytest.raises(SessionUnavailable):
+            await session.call("send", chat_type="group", chat_id=1, text="hello")
+        # The worker's log proves the refusal preceded submission: only
+        # the startup and the lookup commands reached the SDK.
+        logged = command_log.read_text()
+        assert "APISendMessages" not in logged
+        assert "_get item info #1 5" in logged
+        # The late reply lands, the serial loop is free, commands serve.
+        await wait_until(lambda: not session.late_awaits)
+        assert await session.call("events") == []
+    finally:
+        await session.stop()
+
+
+async def test_result_record_without_payload_fails_one_command(config):
+    """A result record with neither payload fails its command, not the loop.
+
+    The reader keeps reading after the unreadable envelope: the matching
+    future fails recoverably and a following well-formed result still
+    dispatches.
+    """
+    from types import SimpleNamespace
+
+    session = SimplexChatSession(config)
+    stdout = asyncio.StreamReader()
+    session.process = SimpleNamespace(stdout=stdout)
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    ready.set_result(1)
+    session.ready = ready
+    reader = asyncio.create_task(session._read())
+    first = loop.create_future()
+    second = loop.create_future()
+    session.pending["one"] = first
+    session.pending["two"] = second
+    try:
+        stdout.feed_data(b'SXRPC {"kind":"result","id":"one"}\n')
+        with pytest.raises(SessionError, match="unreadable"):
+            await first
+        assert not reader.done()
+        stdout.feed_data(b'SXRPC {"kind":"result","id":"two","result":[1]}\n')
+        assert await second == [1]
+        assert not reader.done()
+    finally:
+        stdout.feed_eof()
+        await reader
+    assert session.failed
 
 
 async def test_startup_deadline_reaps_stalled_initialization(config, stub_sdk):

@@ -614,6 +614,33 @@ async def test_edit_body_comes_from_the_max_version_row_not_the_feed_row(
         await adapter.stop()
 
 
+async def test_newest_only_reply_admits_the_event_the_full_list_admitted(
+    config, context
+):
+    """The worker's shaped newest-row reply resolves like the full list.
+
+    The item-versions reply carries only the max-id version row, so the
+    adapter's resolution and admission stay identical to the full-list
+    contract the same native store served before the shaping.
+    """
+    ctx, _ = context
+    session = NativeSession(
+        config, versions={30: [version(7, "Hello"), version(12, "Edited body")]}
+    )
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(edited_item(30, text="Hello"))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event = ctx.admit_inbound.call_args.args[0]
+        assert event.event_kind == "message.edited"
+        assert event.payload == {"body": "Edited body"}
+        assert event.source_native_ref.native_message_id.endswith(":item:30:edited:v12")
+        await wait_until(lambda: adapter.state == "healthy" and not session.events)
+    finally:
+        await adapter.stop()
+
+
 class SessionFailureVersions(NativeSession):
     """A session whose item-version lookups fail inside the session.
 
@@ -1712,6 +1739,51 @@ async def test_recovery_replays_missed_pages_oldest_first(config, context):
         assert all(
             call.args[1] == "recovered" for call in ctx.admit_inbound.await_args_list
         )
+    finally:
+        await adapter.stop()
+
+
+async def test_stalled_contained_lookup_releases_the_handoff_reservation(
+    config,
+    context,
+):
+    """A send refused behind a stalled contained lookup releases cleanly.
+
+    The session refuses non-contained commands while a retired lookup's
+    late reply is still possible; deliver sees the pre-write refusal,
+    releases the reservation, and the same attempt retries once the
+    worker's serial loop is free again.
+    """
+    from medre.core.contracts.adapter import AdapterSendError
+
+    from medre.adapters.simplexchat.session import SessionUnavailable
+
+    stalled = True
+
+    class StalledLookup(NativeSession):
+        async def call(self, op, **kwargs):
+            if stalled and op in {"send", "quote_target"}:
+                raise SessionUnavailable(
+                    "SimpleX session awaits a contained command's late reply"
+                )
+            return await super().call(op, **kwargs)
+
+    session = StalledLookup(config)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(context[0])
+    try:
+        with pytest.raises(AdapterSendError, match="before send"):
+            await adapter.deliver(rendered(attempt()))
+        # The refusal preceded submission, so no reservation stranded.
+        assert (
+            adapter.ledger.db.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0]
+            == 0
+        )
+        assert not session.sent
+        stalled = False
+        result = await adapter.deliver(rendered(attempt()))
+        assert result.confirmation_level == "local_queue"
+        assert len(session.sent) == 1
     finally:
         await adapter.stop()
 
