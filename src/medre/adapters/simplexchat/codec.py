@@ -178,6 +178,7 @@ class SimplexChatCodec:
         item: Mapping[str, Any],
         *,
         version: Mapping[str, Any] | None = None,
+        created_replay: bool = False,
     ) -> CanonicalEvent | None:
         if not isinstance(info, Mapping) or not isinstance(item, Mapping):
             return None
@@ -196,7 +197,23 @@ class SimplexChatCodec:
         kind = self.mutation_kind(meta)
         deleted = kind == "deleted"
         timestamp_source: object = meta.get("itemTs")
-        if kind is None:
+        if created_replay and kind == "edited":
+            # Created-replay admission: the recovery walk scheduled this
+            # item as a new message and the store re-read edit-shaped
+            # before the replay read, so the carried decision admits the
+            # created message it scheduled. The identity, direction and
+            # policy gates are the edit row's — the store's current shape
+            # for the item — and the body comes from the resolved version
+            # row, while the event keeps the row's original creation
+            # timestamp.
+            if not self.edit_eligible(info, item) or not isinstance(version, Mapping):
+                return None
+            replay_content = _mapping(version.get("msgContent"))
+            if replay_content.get("type") != "text":
+                return None
+            event_kind = "message.created"
+            text = replay_content.get("text")
+        elif kind is None:
             if (
                 content.get("type") != "rcvMsgContent"
                 or message.get("type") != "text"
@@ -242,11 +259,13 @@ class SimplexChatCodec:
             event_kind = "message.edited"
             suffix = f":edited:v{version_id}"
             timestamp_source = version.get("itemVersionTs")
-        text = (
-            version_content.get("text")
-            if event_kind == "message.edited"
-            else message.get("text")
-        )
+            text = version_content.get("text")
+        if event_kind == "message.edited":
+            text = version_content.get("text")
+        elif not created_replay:
+            # A created-replay row's text came from its resolved version
+            # row; a plain created or deleted row reads its own body.
+            text = message.get("text")
         if event_kind != "message.deleted" and (
             not plain_text(text)
             or not text.strip()
