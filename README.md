@@ -1,6 +1,6 @@
 # medre-adapter-simplexchat
 
-The SimpleX Chat adapter for MEDRE.
+The SimpleX Chat adapter for [MEDRE](https://github.com/jeremiah-k/medre).
 
 Use the [setup guide](docs/setup.md) for the setup and verification sequence.
 
