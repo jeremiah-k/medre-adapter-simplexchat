@@ -104,11 +104,30 @@ class _EditResolution:
     succeed: a failed admission retries the same resolved version — and
     the same canonical UUID — instead of re-resolving against a native
     store that may have advanced past it. An unverified lookup resolves
-    nothing and is retried whole.
+    nothing and is retried whole; ``deferrals`` counts the tail
+    re-enqueues spent by one unverified record.
     """
 
     version_id: int | None = None
     version: Mapping[str, Any] | None = None
+    deferrals: int = 0
+
+
+# An unverified head edit re-enqueues behind its batch this many times
+# before dropping with evidence. The native event queue keeps draining
+# during the retries, and the bound keeps a lookup that never verifies
+# from deferring the records behind the edit without end.
+_UNVERIFIED_EDIT_DEFERRAL_LIMIT = 16
+
+
+def _record_item_id(record: Any) -> int | None:
+    """Read a live record's item id tolerantly; malformed rows read as None."""
+    if not isinstance(record, Mapping):
+        return None
+    item = record.get("chatItem")
+    meta = item.get("meta") if isinstance(item, Mapping) else None
+    item_id = meta.get("itemId") if isinstance(meta, Mapping) else None
+    return item_id if type(item_id) is int else None
 
 
 class SimplexChatAdapter(AdapterContract):
@@ -143,6 +162,7 @@ class SimplexChatAdapter(AdapterContract):
         self._reported_health: str | None = None
         self.admission_failures = 0
         self.absent_edit_drops = 0
+        self.unverified_edit_drops = 0
         self.recovery_deletion_skips = 0
         self.pending_edit_drops = 0
 
@@ -1232,14 +1252,17 @@ class SimplexChatAdapter(AdapterContract):
         while True:
             session.wake.clear()
             try:
-                if not pending:
-                    records = await session.call("events")
-                    if not isinstance(records, list):
-                        raise AdapterPermanentError("Malformed SimpleX event batch")
-                    # Every record carries its own resolution holder, so a
-                    # retried record reuses its resolved edit while later
-                    # edits resolve as separate revisions.
-                    pending = [(record, _EditResolution()) for record in records]
+                # The native queue drains every cycle, deferrals included:
+                # a head edit held for an unverified lookup must not stop
+                # the worker's bounded event buffer from emptying.
+                records = await session.call("events")
+                if not isinstance(records, list):
+                    raise AdapterPermanentError("Malformed SimpleX event batch")
+                # Every record carries its own resolution holder, so a
+                # retried record reuses its resolved edit while later
+                # edits resolve as separate revisions.
+                pending.extend((record, _EditResolution()) for record in records)
+                deferred: set[int] = set()
                 while pending:
                     record, edit = pending[0]
                     if (
@@ -1248,11 +1271,30 @@ class SimplexChatAdapter(AdapterContract):
                         or not isinstance(record.get("chatItem"), Mapping)
                     ):
                         raise AdapterPermanentError("Malformed SimpleX event record")
-                    await self._ingest(
-                        record["chatInfo"], record["chatItem"], "live", edit=edit
-                    )
+                    item_id = _record_item_id(record)
+                    if item_id is not None and item_id in deferred:
+                        # This cycle retried the deferred edit at the head;
+                        # the poll wait yields and the next cycle re-enters
+                        # it before later records.
+                        break
+                    try:
+                        await self._ingest(
+                            record["chatInfo"], record["chatItem"], "live", edit=edit
+                        )
+                    except NativeItemVersionUnavailable:
+                        # The unverified record stays retryable without
+                        # pinning the queue on it: unrelated records pass
+                        # the deferred edit, its item's records stay behind
+                        # it, and the deferral itself is bounded.
+                        self.admission_failures += 1
+                        self._set_state("degraded", epoch=epoch)
+                        self._defer_unverified_head(pending)
+                        if item_id is not None:
+                            deferred.add(item_id)
+                        continue
                     pending.pop(0)
-                self._set_state("healthy", epoch=epoch)
+                if not pending:
+                    self._set_state("healthy", epoch=epoch)
             except (SessionError, AdapterPermanentError):
                 self._set_state("failed", epoch=epoch)
                 await session.stop()
@@ -1270,6 +1312,40 @@ class SimplexChatAdapter(AdapterContract):
                 )
             except TimeoutError:
                 pass
+
+    def _defer_unverified_head(
+        self, pending: list[tuple[Any, _EditResolution]]
+    ) -> None:
+        """Re-enqueue an unverified head edit behind the batch, its item with it.
+
+        The record keeps its resolution holder and moves to the queue's
+        tail together with every later record of the same item, so
+        unrelated records pass the deferred edit while an item's own
+        mutations keep their native order behind it. Past the deferral
+        limit the record drops with evidence instead of retrying
+        forever: the revision stays unsealed, so restart discovery
+        re-enters the row once the lookup can verify.
+        """
+        record, edit = pending.pop(0)
+        item_id = _record_item_id(record)
+        edit.deferrals += 1
+        if edit.deferrals > _UNVERIFIED_EDIT_DEFERRAL_LIMIT:
+            self.unverified_edit_drops += 1
+            self.ctx.logger.warning(
+                "simplexchat dropped the edit of item %s in %s: the version"
+                " lookup stayed unverified past %d deferrals",
+                item_id,
+                chat_channel(record["chatInfo"]),
+                _UNVERIFIED_EDIT_DEFERRAL_LIMIT,
+            )
+            return
+        group = [(record, edit)]
+        if item_id is not None:
+            rest: list[tuple[Any, _EditResolution]] = []
+            for entry in pending:
+                (group if _record_item_id(entry[0]) == item_id else rest).append(entry)
+            pending[:] = rest
+        pending.extend(group)
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         kind, number, text, reply_ref, fallback_text = validate_payload(
@@ -1474,6 +1550,7 @@ class SimplexChatAdapter(AdapterContract):
             "configured_conversations": len(self.config.chats),
             "admission_failures": self.admission_failures,
             "absent_edit_drops": self.absent_edit_drops,
+            "unverified_edit_drops": self.unverified_edit_drops,
             "recovery_deletion_skips": self.recovery_deletion_skips,
             "pending_edit_drops": self.pending_edit_drops,
         }
