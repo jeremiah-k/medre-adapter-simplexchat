@@ -167,7 +167,10 @@ the item retryable with the same canonical UUID. Recovered ID writes are batched
 per page. Both native state and the processed-ID ledger are required for recovery.
 
 Live buffering is bounded to 256 records and 1 MiB of serialized payload. Overflow
-MUST stop the native stream for recovery rather than overwrite evidence. Native
+MUST stop the native stream for recovery rather than overwrite evidence. The
+adapter's combined live-admission buffer carries the same record bound on its
+own side of the drain, and exceeding it stops the native stream for recovery
+the same way. Native
 history that expires or is deleted before recovery cannot be reconstructed;
 offline remote deletions of admitted items are likewise unrecoverable from
 history, because without the live deletion event their rows are

@@ -1060,6 +1060,62 @@ async def test_persistently_unverified_edit_drops_with_evidence(config, context)
         await adapter.stop()
 
 
+async def test_sustained_unverified_stream_restarts_at_the_pending_bound(
+    config, context
+):
+    """The combined pending buffer carries its own record bound.
+
+    Each cycle appends another native batch while every record's lookup
+    stays unverified: deferrals drain one head retry per cycle, so the
+    drop bound cannot keep up with sustained arrivals and the buffer
+    grows without the native queue's own guard seeing it. The record
+    bound restarts the owner through the permanent-failure path, and
+    restart discovery recovers the unsealed rows.
+    """
+    ctx, _ = context
+    rows: list[dict] = []
+    session = NativeSession(config, rows)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        session.incoming(item(7))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        # A fresh unverified edit for every record: nothing can complete,
+        # so every cycle appends its batch behind the stuck deferrals.
+        for number in range(300):
+            session.versions[500 + number] = None
+            session.incoming(edited_item(500 + number))
+            rows.append(session.rows.pop())
+        await wait_until(lambda: adapter.state == "failed")
+        assert session.closed
+        # Restart discovery recovers the unsealed edits once the lookups
+        # verify: the failed cycle dropped nothing and sealed nothing.
+        assert adapter.unverified_edit_drops == 0
+        session.versions.update(
+            {
+                500 + number: [version(500 + number, "Hello <SimpleX> & 世界")]
+                for number in range(300)
+            }
+        )
+        ctx.admit_inbound.reset_mock()
+        # The failed cycle stopped its session: recovery replays through a
+        # fresh worker over the same history.
+        again_session = NativeSession(config, rows, session.versions)
+        again = SimplexChatAdapter(config, session_factory=lambda _: again_session)
+        await again.start(ctx)
+        try:
+            await wait_until(lambda: ctx.admit_inbound.await_count == 300)
+            kinds = {
+                call.args[0].event_kind for call in ctx.admit_inbound.call_args_list
+            }
+            assert kinds == {"message.edited"}
+            assert again.state == "healthy"
+        finally:
+            await again.stop()
+    finally:
+        await adapter.stop()
+
+
 async def test_ineligible_edit_rows_never_read_versions(config, context):
     """Direction-gated edits drop before the native version lookup.
 

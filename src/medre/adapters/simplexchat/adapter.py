@@ -118,6 +118,11 @@ class _EditResolution:
 # during the retries, and the bound keeps a lookup that never verifies
 # from deferring the records behind the edit without end.
 _UNVERIFIED_EDIT_DEFERRAL_LIMIT = 16
+# The combined live-admission buffer's record bound. The native queue
+# bounds its own memory at the same record count; the adapter's drain can
+# outrun that guard, so the combined pending buffer carries the bound
+# itself and restarts the owner through the permanent-failure path.
+_PENDING_ADMISSION_LIMIT = 256
 
 
 def _record_item_id(record: Any) -> int | None:
@@ -1249,19 +1254,37 @@ class SimplexChatAdapter(AdapterContract):
         if session is None:
             raise SessionError("SimpleX session is unavailable")
         pending: list[tuple[Any, _EditResolution]] = []
+        admission_blocked = False
         while True:
             session.wake.clear()
             try:
                 # The native queue drains every cycle, deferrals included:
                 # a head edit held for an unverified lookup must not stop
-                # the worker's bounded event buffer from emptying.
-                records = await session.call("events")
-                if not isinstance(records, list):
-                    raise AdapterPermanentError("Malformed SimpleX event batch")
-                # Every record carries its own resolution holder, so a
-                # retried record reuses its resolved edit while later
-                # edits resolve as separate revisions.
-                pending.extend((record, _EditResolution()) for record in records)
+                # the worker's bounded event buffer from emptying. A
+                # generic admission failure instead holds backpressure
+                # until the blocked head retries, so repeated failures
+                # cannot grow pending without bound.
+                if not pending or not admission_blocked:
+                    admission_blocked = False
+                    records = await session.call("events")
+                    if not isinstance(records, list):
+                        raise AdapterPermanentError("Malformed SimpleX event batch")
+                    # Every record carries its own resolution holder, so a
+                    # retried record reuses its resolved edit while later
+                    # edits resolve as separate revisions.
+                    pending.extend((record, _EditResolution()) for record in records)
+                    if len(pending) > _PENDING_ADMISSION_LIMIT:
+                        # A deferral drains one head retry per cycle, so a
+                        # sustained unverified stream can outpace the drop
+                        # bound and grow the combined buffer without
+                        # limit — the native queue's own guard cannot see
+                        # memory this side of the drain. The bound
+                        # restarts the owner through the permanent-failure
+                        # path, and restart discovery recovers the
+                        # unsealed rows.
+                        raise AdapterPermanentError(
+                            "SimpleX pending admission buffer exceeded its bound"
+                        )
                 deferred: set[int] = set()
                 while pending:
                     record, edit = pending[0]
@@ -1288,11 +1311,13 @@ class SimplexChatAdapter(AdapterContract):
                         # it, and the deferral itself is bounded.
                         self.admission_failures += 1
                         self._set_state("degraded", epoch=epoch)
+                        admission_blocked = False
                         self._defer_unverified_head(pending)
                         if item_id is not None:
                             deferred.add(item_id)
                         continue
                     pending.pop(0)
+                    admission_blocked = False
                 if not pending:
                     self._set_state("healthy", epoch=epoch)
             except (SessionError, AdapterPermanentError):
@@ -1304,6 +1329,7 @@ class SimplexChatAdapter(AdapterContract):
                     self._set_state("failed", epoch=epoch)
                 raise
             except Exception:
+                admission_blocked = True
                 self.admission_failures += 1
                 self._set_state("degraded", epoch=epoch)
             try:
