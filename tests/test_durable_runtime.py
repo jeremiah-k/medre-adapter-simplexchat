@@ -170,6 +170,174 @@ async def test_missing_anchor_rescan_stops_at_a_deletion_only_page(config, conte
         await adapter.stop()
 
 
+async def test_missing_anchor_rescan_replays_pages_oldest_first(config, context):
+    """Missing-anchor recovery keeps the discovery replay's page order.
+
+    The discovery pass replays missed pages oldest-first; the bounded
+    rescan that replaces a lost anchor's page admits the same way, so the
+    older page's created evidence is admitted before the newer page's
+    rows replay instead of the newest page landing first.
+    """
+    ctx, _ = context
+    rows = [item(n) for n in range(1, 130)]
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await first.start(ctx)
+    try:
+        assert not ctx.admit_inbound.await_count
+        assert first.inbox.mutation_boundary("group:1")
+    finally:
+        await first.stop()
+    # An unseen create lands in the older page and another at the newest
+    # edge; the older page's anchor is hard-deleted between the discovery
+    # read and the replay re-read, so the rescan walks both pages.
+    rows.insert(40, item(200))
+    rows.append(item(140))
+    anchor = rows[-64]["meta"]["itemId"]
+    session = NativeSession(config, rows)
+    session.anchor_deletions = {anchor: 1}
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        order = [
+            call.args[0].source_native_ref.native_message_id.rsplit(":", 1)[-1]
+            for call in ctx.admit_inbound.call_args_list
+        ]
+        assert order == ["200", "140"]
+    finally:
+        await adapter.stop()
+
+
+async def test_rescan_ends_the_original_replay_walk(config, context):
+    """The rescan owns every surviving page above its stop bound.
+
+    When the oldest scheduled anchor dies, the replacement rescan admits
+    the newest page's work and stops; resuming the original plan would
+    admit an older surviving page after newer work and break the
+    promised oldest-first admission order. The replay therefore ends
+    after a rescan, and the surviving pages re-enter the next restart's
+    discovery, which replays them oldest-first.
+    """
+    ctx, _ = context
+    rows = [item(n) for n in range(1, 257)]
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await first.start(ctx)
+    try:
+        assert not ctx.admit_inbound.await_count
+        assert first.inbox.mutation_boundary("group:1")
+    finally:
+        await first.stop()
+    # Three unseen creates across the history: one in the oldest page,
+    # one in a middle page and one at the newest edge. The oldest page's
+    # pagination anchor is hard-deleted between the discovery read and
+    # its replay re-read, so the rescan walks from the newest page and
+    # stops at the first unschedulable one.
+    rows.insert(10, item(1000))
+    rows.insert(101, item(1001))
+    rows.append(item(1002))
+    # The anchor that fetches the 1000-create's window is the 1001
+    # window's oldest row.
+    anchor = rows[67]["meta"]["itemId"]
+    session = NativeSession(config, rows)
+    session.anchor_deletions = {anchor: 1}
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(ctx)
+    try:
+        refs = [
+            call.args[0].source_native_ref.native_message_id.rsplit(":", 1)[-1]
+            for call in ctx.admit_inbound.call_args_list
+        ]
+        # Only the rescan's newest page admitted: the middle page's older
+        # create did not land after newer work.
+        assert refs == ["1002"]
+        assert adapter.state == "healthy"
+    finally:
+        await adapter.stop()
+    # The deferred pages re-enter the next restart's discovery and admit
+    # oldest-first.
+    ctx.admit_inbound.reset_mock()
+    again_session = NativeSession(config, session.rows)
+    again = SimplexChatAdapter(config, session_factory=lambda _: again_session)
+    await again.start(ctx)
+    try:
+        refs = [
+            call.args[0].source_native_ref.native_message_id.rsplit(":", 1)[-1]
+            for call in ctx.admit_inbound.call_args_list
+        ]
+        assert refs == ["1000", "1001"]
+    finally:
+        await again.stop()
+
+
+async def test_rescan_replay_rereads_each_derived_page(config, context):
+    """The rescan replays re-read pages, not the walk's captured rows.
+
+    The walk retains replacement anchors only. A row the native
+    controller applies into a walked window after the walk read it but
+    before the oldest-first replay re-reads it must admit through the
+    re-read, the same contract the discovery replay follows.
+    """
+    ctx, _ = context
+    rows = [item(n) for n in range(1, 130)]
+    first = SimplexChatAdapter(
+        config, session_factory=lambda _: NativeSession(config, rows)
+    )
+    await first.start(ctx)
+    try:
+        assert not ctx.admit_inbound.await_count
+        assert first.inbox.mutation_boundary("group:1")
+    finally:
+        await first.stop()
+    rows.insert(40, item(200))
+    rows.append(item(140))
+    anchor = rows[-64]["meta"]["itemId"]
+
+    class AppliedBetweenWalkAndReplay(NativeSession):
+        """Feed one unseen row into the newest window mid-recovery."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.anchor_deletions = {anchor: 1}
+            self.saw_missing = False
+            self.injected = False
+
+        async def call(self, op, **args):
+            result = await super().call(op, **args)
+            if op == "history" and result.get("anchor") == "missing":
+                self.saw_missing = True
+            elif (
+                op == "history"
+                and self.saw_missing
+                and not self.injected
+                and args.get("before")
+            ):
+                # The rescan walk's first derived-page read: the row
+                # lands in the newest window, which only re-reads at the
+                # replay.
+                self.rows.append(item(999))
+                self.injected = True
+            return result
+
+    recovery = AppliedBetweenWalkAndReplay(config, rows)
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: recovery)
+    await adapter.start(ctx)
+    try:
+        refs = [
+            call.args[0].source_native_ref.native_message_id.rsplit(":", 1)[-1]
+            for call in ctx.admit_inbound.call_args_list
+        ]
+        # The applied row re-classified under the re-read and admitted
+        # after the older page, the recovery order staying oldest-first.
+        assert refs == ["200", "140", "999"]
+        assert recovery.injected
+        assert adapter.state == "healthy"
+    finally:
+        await adapter.stop()
+
+
 async def test_missing_discovery_anchor_rewalks_from_the_newest_page(config, context):
     """A discovery read survives losing its own pagination anchor.
 

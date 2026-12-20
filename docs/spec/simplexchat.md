@@ -145,7 +145,10 @@ that carries the newest page, and the replay re-derives its walk from that
 page with retained-ID and revision dedup, bounded at the first page the
 discovery pass would not have scheduled; deeper rows re-enter the next
 restart's discovery under freshly derived anchors instead of aborting
-startup. Plain `deleted` history rows carry no actor — a local
+startup. The replacement walk derives page anchors only and re-reads each
+bounded page oldest-first, and the restart's replay ends there: surviving
+scheduled pages re-enter the next restart's discovery, so no admitted row
+lands after newer work within one restart. Plain `deleted` history rows carry no actor — a local
 hide and a remote delete are indistinguishable — so restart recovery skips
 them with a recorded evidence counter instead of fabricating `message.deleted`;
 a `moderated` history deletion recovers only when its `byGroupMember.memberId`

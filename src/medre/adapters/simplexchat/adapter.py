@@ -428,10 +428,22 @@ class SimplexChatAdapter(AdapterContract):
                         await self._rescan_missing_anchor(
                             channel, page_info, missed, establishing=establishing
                         )
-                        continue
+                        # The rescan owns the surviving plan above its stop
+                        # bound: it re-derived every page newer than the
+                        # failed anchor and replayed them oldest-first, and
+                        # pages older than it were already replayed. Ending
+                        # the walk keeps one ordering decision — no admitted
+                        # row lands after newer work this restart; anything
+                        # the rescan's bound excluded re-enters the next
+                        # restart's discovery under fresh anchors.
+                        break
                     self._validate_conversation(page_info, channel)
                     await self._replay_page(
-                        channel, page_info, missed, establishing=establishing
+                        channel,
+                        page_info,
+                        missed,
+                        establishing=establishing,
+                        scheduled_created=missed_created.get(anchor),
                     )
                 if not initialized:
                     # A first-use baseline is itself the mutation boundary:
@@ -719,21 +731,50 @@ class SimplexChatAdapter(AdapterContract):
         the discovery pass would not have scheduled — deeper rows re-enter
         the next restart's discovery under freshly derived anchors, so the
         rescan never degrades into a catch-all history walk. A second
-        missing anchor ends the walk the same way.
+        missing anchor ends the walk the same way. The derived pages
+        replay oldest-first, the cross-page order the discovery pass's own
+        replay uses.
+
+        The walk retains page anchors only, never the walked pages'
+        payloads: it derives the replacement anchors first, then re-reads
+        one bounded page at a time oldest-first and replays it before
+        reading the next — the recovery contract the discovery replay
+        already follows. A replacement page whose own anchor dies before
+        its re-read logs the loss and defers to the next restart's
+        discovery instead of reading past it.
         """
+        # The walk derives the bounded replacement anchors first and the
+        # replay re-reads the pages oldest-first, the same cross-page
+        # order the discovery pass replays missed pages in: a page's own
+        # admissions never influence another page's scheduling decision,
+        # and an older page's created evidence is admitted before a newer
+        # page replays against it.
+        codec = self.codec
+        inbox = self.inbox
+        if codec is None or inbox is None:
+            raise AdapterPermanentError("SimpleX ingress is not started")
+        anchors: list[int | None] = []
+        created_by_anchor: dict[int | None, set[int]] = {}
         rescan_anchors: set[int] = set()
+        before: int | None = None
         while True:
             self._validate_conversation(page_info, channel)
-            # The walk decides on the pre-page ledger state — a page's own
-            # admissions must not make it look like the walk's end — and
-            # the discovery pass's own scheduling predicate bounds it.
+            # Every page decides on the pre-replay ledger state, and the
+            # discovery pass's own scheduling predicate bounds the walk.
             if not self._rescan_schedulable(
                 channel, newest_rows, info=page_info, establishing=establishing
             ):
                 break
-            await self._replay_page(
-                channel, page_info, newest_rows, establishing=establishing
-            )
+            anchors.append(before)
+            if establishing:
+                created = {
+                    row["meta"]["itemId"]
+                    for row in newest_rows
+                    if codec.mutation_kind(row["meta"]) is None
+                    and not inbox.contains(channel, row["meta"]["itemId"])
+                }
+                if created:
+                    created_by_anchor[before] = created
             if len(newest_rows) < 64:
                 break
             before = newest_rows[0]["meta"]["itemId"]
@@ -743,6 +784,24 @@ class SimplexChatAdapter(AdapterContract):
             page_info, newest_rows, missing = await self._history(channel, before)
             if missing:
                 break
+        for anchor in reversed(anchors):
+            page_info, rows, missing = await self._history(channel, anchor)
+            if missing:
+                self.ctx.logger.warning(
+                    "simplexchat lost the rescan anchor %s in %s:"
+                    " deferring its page to the next restart",
+                    anchor,
+                    channel,
+                )
+                continue
+            self._validate_conversation(page_info, channel)
+            await self._replay_page(
+                channel,
+                page_info,
+                rows,
+                establishing=establishing,
+                scheduled_created=created_by_anchor.get(anchor),
+            )
 
     async def _baseline_revision(self, channel: str, item_id: int) -> str | None:
         """Resolve one baseline edit row's revision without admitting it.
