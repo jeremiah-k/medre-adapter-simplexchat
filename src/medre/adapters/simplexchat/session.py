@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
 import sys
 from dataclasses import asdict
@@ -16,6 +17,9 @@ from .state import ProfileLease
 
 _STOP_TIMEOUT = 5.0
 _DRAIN_TIMEOUT = 2.0
+# The worker writes "kind" and "id" first in every result line, so a
+# retained frame prefix names the command it answered.
+_RESULT_ID = re.compile(rb'"id"\s*:\s*"([0-9a-f]{32})"')
 
 
 class SessionError(RuntimeError):
@@ -136,13 +140,15 @@ class SimplexChatSession:
                     # A result line longer than the reader limit never
                     # reached a command future. readuntil leaves the
                     # buffer intact, so exactly the scanned prefix is
-                    # discarded and reading resumes inside the same frame:
-                    # one oversized frame fails one in-flight command, and
-                    # every line behind its newline stays dispatchable.
+                    # discarded and reading resumes inside the same frame.
+                    # The prefix carries the command id, so the frame
+                    # retires its own command once, an id the contained
+                    # deadline already retired is dropped, and every line
+                    # behind the frame's newline stays dispatchable.
+                    prefix = await stdout.read(exc.consumed)
                     if not oversized:
-                        self._lose_result_line()
+                        self._lose_result_line(prefix)
                         oversized = True
-                    await stdout.read(exc.consumed)
                     continue
                 except asyncio.IncompleteReadError:
                     break
@@ -154,9 +160,10 @@ class SimplexChatSession:
                     kind = record["kind"]
                 except (ValueError, KeyError, TypeError):
                     # One unreadable line must not fail the session: the
-                    # worker is alive, so the in-flight command fails
-                    # recoverably and the surviving stream keeps being read.
-                    self._lose_result_line()
+                    # worker is alive, so the line retires only the command
+                    # its id names, recoverably, and the surviving stream
+                    # keeps being read.
+                    self._lose_result_line(line[6:])
                     continue
                 if kind == "ready":
                     ready.set_result(record["user_id"])
@@ -199,20 +206,30 @@ class SimplexChatSession:
                     )
             self.wake.set()
 
-    def _lose_result_line(self) -> None:
-        """Fail the in-flight command without failing the surviving session.
+    def _lose_result_line(self, frame: bytes = b"") -> None:
+        """Retire only the pending id the lost line answered, if any.
 
-        Calls serialize under ``call``'s lock, so at most one command
-        awaits a result when a line is lost. The failed future surfaces a
-        ``SessionError`` whose outcome is merely unread, not uncertain: no
-        native stop follows, and the item-version lookup translates the
-        failure into its retryable outcome.
+        The worker writes ``kind`` and ``id`` first in every result line,
+        so the retained prefix carries the id even when the envelope is
+        unreadable: the matching future surfaces a ``SessionError`` whose
+        outcome is merely unread, not uncertain — no native stop follows,
+        and the item-version lookup translates the failure into its
+        retryable outcome. A frame answering an id the contained deadline
+        already retired, or one carrying no id at all, answers nothing
+        and is dropped without failing any other command or the session.
         """
-        for future in self.pending.values():
-            if future is not None and not future.done():
-                future.set_exception(
-                    SessionError("SimpleX native result line was unreadable")
-                )
+        match = _RESULT_ID.search(frame)
+        future = None
+        if match is not None:
+            command = match.group(1).decode("ascii")
+            future = self.pending.get(command)
+            # The lost frame named the id, so the worker's serial loop is
+            # free again.
+            self.late_awaits.discard(command)
+        if future is not None and not future.done():
+            future.set_exception(
+                SessionError("SimpleX native result line was unreadable")
+            )
 
     async def call(
         self, operation: str, *, contained_deadline: bool = False, **args: Any

@@ -43,23 +43,28 @@ class ChatApi:
         if "item info" in command:
             # The item lookup is steerable for the containment tests: the
             # first reply can lag past the command deadline, and the reply
-            # row can exceed the session reader's line limit.
+            # row can exceed the session reader's line limit. The version
+            # row mirrors the requested item id and the padding applies
+            # once, so a late or oversized reply cannot pass for a later
+            # lookup's own.
             if ChatApi.ITEM_DELAY:
                 await asyncio.sleep(ChatApi.ITEM_DELAY)
                 ChatApi.ITEM_DELAY = 0.0
+            item_id = int(command.rsplit(" ", 1)[1])
             row = {
-                "chatItemVersionId": 5,
+                "chatItemVersionId": item_id,
                 "msgContent": {"type": "text", "text": "body"},
             }
             if ChatApi.ITEM_PAD:
                 row["pad"] = "x" * ChatApi.ITEM_PAD
+                ChatApi.ITEM_PAD = 0
             return {
                 "type": "chatItemInfo",
                 "user": {"userId": 1},
                 "chatItem": {
                     "chatInfo": {"type": "group", "groupInfo": {"groupId": 1}},
                     "chatItem": {
-                        "meta": {"itemId": 5},
+                        "meta": {"itemId": item_id},
                         "content": {"type": "rcvMsgContent"},
                     },
                 },
@@ -150,16 +155,17 @@ async def test_contained_lookup_deadline_ignores_the_late_reply_and_keeps_the_se
         assert process.returncode is None
         assert not session.failed
         # The worker answers the first command after its deadline; the
-        # retired id makes that late line a no-op and the retry resolves.
+        # retired id makes that late line a no-op and the retry resolves
+        # with its own row, whose version differs from the late one's.
         result = await session.call(
             "item_versions",
             chat_type="group",
             chat_id=1,
-            item_id=5,
+            item_id=6,
             contained_deadline=True,
         )
         assert result["outcome"] == "verified"
-        assert result["version"]["chatItemVersionId"] == 5
+        assert result["version"]["chatItemVersionId"] == 6
         await wait_until(lambda: not session.pending)
         # The surviving reader still drains native events.
         assert await session.call("events") == []
@@ -169,6 +175,57 @@ async def test_contained_lookup_deadline_ignores_the_late_reply_and_keeps_the_se
         await wait_until(lambda: session.failed)
         with pytest.raises(SessionError, match="unavailable"):
             await session.call("events")
+    finally:
+        await session.stop()
+
+
+async def test_oversized_late_reply_drops_only_the_retired_id(
+    config, stub_sdk, monkeypatch
+):
+    """An oversized reply for an expired lookup answers no live command.
+
+    The retired lookup's reply both arrives late and exceeds the reader
+    limit while the next lookup is still in flight: the frame prefix
+    names the retired id, so no in-flight future fails, the worker
+    survives, and the next lookup resolves from its own unpadded reply
+    instead of inheriting the lost frame's failure.
+    """
+    from conftest import wait_until
+
+    monkeypatch.setenv("STUB_ITEM_DELAY", "1.5")
+    monkeypatch.setenv("STUB_ITEM_PAD", str(9 * 1024 * 1024))
+    session = SimplexChatSession(replace(config, command_timeout_seconds=1.0))
+    await session.start()
+    process = session.process
+    try:
+        with pytest.raises(SessionError, match="uncertain"):
+            await session.call(
+                "item_versions",
+                chat_type="group",
+                chat_id=1,
+                item_id=5,
+                contained_deadline=True,
+            )
+        assert process.returncode is None
+        assert not session.failed
+        # The retry is still pending when the oversized late reply for the
+        # retired id arrives; the id correlation drops that frame without
+        # failing it, and the retry resolves from its own reply.
+        result = await session.call(
+            "item_versions",
+            chat_type="group",
+            chat_id=1,
+            item_id=6,
+            contained_deadline=True,
+        )
+        assert result["outcome"] == "verified"
+        assert result["version"]["chatItemVersionId"] == 6
+        assert "pad" not in result["version"]
+        assert process.returncode is None
+        assert not session.failed
+        await wait_until(lambda: not session.pending)
+        # The surviving reader still drains native events.
+        assert await session.call("events") == []
     finally:
         await session.stop()
 
@@ -222,6 +279,51 @@ async def test_send_refused_while_contained_lookup_awaits_its_late_reply(
         assert await session.call("events") == []
     finally:
         await session.stop()
+
+
+async def test_unreadable_result_line_fails_only_the_id_it_names(config):
+    """A corrupt envelope answers only the id its prefix carries.
+
+    A line whose JSON cannot parse fails the one pending command the
+    line's id names, recoverably; a corrupt line carrying no id answers
+    nothing - no pending future fails and the surviving stream keeps
+    dispatching well-formed results.
+    """
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    session = SimplexChatSession(config)
+    stdout = asyncio.StreamReader()
+    session.process = SimpleNamespace(stdout=stdout)
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    ready.set_result(1)
+    session.ready = ready
+    reader = asyncio.create_task(session._read())
+    named, waiting = uuid4().hex, uuid4().hex
+    first = loop.create_future()
+    second = loop.create_future()
+    session.pending[named] = first
+    session.pending[waiting] = second
+    try:
+        stdout.feed_data(
+            b'SXRPC {"kind":"result","id":"' + named.encode() + b'",broken\n'
+        )
+        with pytest.raises(SessionError, match="unreadable"):
+            await first
+        assert not second.done()
+        assert not reader.done()
+        stdout.feed_data(b"SXRPC not json at all\n")
+        assert not second.done()
+        stdout.feed_data(
+            b'SXRPC {"kind":"result","id":"' + waiting.encode() + b'","result":7}\n'
+        )
+        assert await second == 7
+        assert not reader.done()
+    finally:
+        stdout.feed_eof()
+        await reader
+    assert session.failed
 
 
 async def test_result_record_without_payload_fails_one_command(config):
