@@ -590,6 +590,11 @@ class SimplexChatAdapter(AdapterContract):
         landed between the scheduling read and this one resolves the
         newest body and the row admits as the created message the walk
         scheduled it as.
+
+        The page's seal retires the pending resolutions it admitted: each
+        just-sealed edit re-resolves once so a newer unsealed native
+        revision admits in the same restart, while an unverified lookup
+        stays retryable through the next restart's discovery.
         """
         codec = self.codec
         inbox = self.inbox
@@ -601,6 +606,7 @@ class SimplexChatAdapter(AdapterContract):
         replay_created: set[int] = set()
         skips: list[tuple[int, str]] = []
         replay_rows: list[Mapping[str, Any]] = []
+        sealed_pending: list[tuple[int, Mapping[str, Any]]] = []
         carried: set[int] = set()
         for row in rows:
             kind = codec.mutation_kind(row["meta"])
@@ -644,6 +650,10 @@ class SimplexChatAdapter(AdapterContract):
         if skips:
             inbox.mutation_admitted_many(channel, skips, consume_item=False)
         for row in replay_rows:
+            had_pending = (
+                codec.mutation_kind(row["meta"]) == "edited"
+                and inbox.pending_edit(channel, row["meta"]["itemId"]) is not None
+            )
             try:
                 item_id = await self._ingest(
                     page_info,
@@ -668,11 +678,34 @@ class SimplexChatAdapter(AdapterContract):
             if item_id is not None:
                 admitted.append(item_id)
                 replay_created.update(created_ids)
+                if had_pending:
+                    sealed_pending.append((item_id, row))
         # Completed revisions and their consumed IDs seal in one
         # page transaction; a crash replays the page under the
         # same canonical UUIDs.
         inbox.admitted_many(channel, admitted, created=created_ids)
         inbox.mutation_admitted_many(channel, sealed, consume_item=True)
+        # The page's seal retired the pending rows it admitted: a newer
+        # unsealed native revision must not wait for the next restart, so
+        # each just-sealed item re-resolves once here and admits under the
+        # per-record transaction like live ingress. An unverified lookup
+        # stays retryable through the next restart's discovery.
+        for pending_item, pending_row in sealed_pending:
+            try:
+                await self._ingest(
+                    page_info,
+                    pending_row,
+                    "recovered",
+                    checkpoint=False,
+                )
+            except NativeItemVersionUnavailable:
+                self.ctx.logger.warning(
+                    "simplexchat deferred the edit of item %s in %s:"
+                    " the version lookup did not verify",
+                    pending_item,
+                    channel,
+                )
+                continue
 
     def _rescan_schedulable(
         self,
