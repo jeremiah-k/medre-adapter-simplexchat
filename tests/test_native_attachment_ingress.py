@@ -11,6 +11,7 @@ descriptor-only.
 """
 
 import asyncio
+import time
 from pathlib import Path
 
 import pytest
@@ -552,6 +553,88 @@ async def test_cancelled_read_reclaims_a_late_spill_at_stop(tmp_path):
         assert await asyncio.to_thread(Path(spill).exists)
         await stopped(adapter)
         assert not await asyncio.to_thread(Path(spill).exists)
+    finally:
+        await stopped(adapter)
+
+
+async def test_inbound_deadline_keeps_the_permit_until_the_read_stops(tmp_path):
+    """A stalled contained read past the deadline still counts against the cap.
+
+    The deadline cancels the waiter, not the read: the worker stays
+    inside the native read, so the held permit joins a reaper that
+    releases it only once the actual read stops and a replacement
+    transfer cannot start in its place.
+    """
+    from medre.core.ingress.content import AttachmentTransferPermitTimeoutError
+
+    seam = attachment_seam(transfer_timeout_seconds=0.05)
+    adapter, session, ctx = make_adapter(tmp_path, seam)
+    session.stall_read = True
+    await started(adapter, ctx)
+    try:
+        at_rest = tmp_path / "state" / "attachments" / "rcv" / "37-7"
+        at_rest.parent.mkdir(parents=True, exist_ok=True)
+        at_rest.write_bytes(PAYLOAD)
+        session.files_by_path[str(at_rest)] = PAYLOAD
+        session.incoming_event(file_complete_event(37, path=str(at_rest)))
+        await asyncio.wait_for(session.stall_read_started.wait(), 1)
+        await wait_until(lambda: adapter.inbound_attachment_deferred == 1)
+        # The permit stays held while the stalled read runs: no
+        # replacement transfer can start in its place.
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        session.stall_read_release.set()
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                async with seam.permits.acquire():
+                    break
+            except AttachmentTransferPermitTimeoutError:
+                assert (
+                    time.monotonic() < deadline
+                ), "the reaper never released the transfer permit"
+                await asyncio.sleep(0.05)
+    finally:
+        await stopped(adapter)
+
+
+async def test_inbound_cancellation_keeps_the_read_permit(tmp_path):
+    """A cancelled contained read hands its permit to the reaper too.
+
+    Cancelling the fetch unwinds the waiter while the worker's contained
+    read keeps running: the permit must keep counting until the actual
+    read stops, exactly like a deadline, and then the cancellation
+    propagates.
+    """
+    from medre.core.ingress.content import AttachmentTransferPermitTimeoutError
+
+    seam = attachment_seam(transfer_timeout_seconds=5.0)
+    adapter, session, ctx = make_adapter(tmp_path, seam)
+    session.stall_read = True
+    await started(adapter, ctx)
+    try:
+        at_rest = tmp_path / "state" / "attachments" / "rcv" / "37-7"
+        at_rest.parent.mkdir(parents=True, exist_ok=True)
+        at_rest.write_bytes(PAYLOAD)
+        session.files_by_path[str(at_rest)] = PAYLOAD
+        session.incoming_event(file_complete_event(37, path=str(at_rest)))
+        await asyncio.wait_for(session.stall_read_started.wait(), 1)
+        adapter.task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.gather(adapter.task)
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        session.stall_read_release.set()
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                async with seam.permits.acquire():
+                    break
+            except AttachmentTransferPermitTimeoutError:
+                assert time.monotonic() < deadline, "permit leaked after cancel"
+                await asyncio.sleep(0.05)
     finally:
         await stopped(adapter)
 

@@ -542,7 +542,11 @@ class NativeSession:
                     self.stall_spill_written.set()
 
                 asyncio.create_task(stalled_worker())
-                await asyncio.Event().wait()
+                # The read itself stays pending until the barrier
+                # releases: a shielded waiter outlives a deadline or a
+                # cancelled caller, so the reply must still land for the
+                # reaper that awaits it.
+                await self.stall_read_release.wait()
                 return {"outcome": "failed"}
             if self.fail_read_with_late_spill:
                 # The real session keeps the retired id in ``late_awaits``

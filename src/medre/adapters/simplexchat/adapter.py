@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import shutil
 import time
@@ -218,6 +219,26 @@ def _record_item_id(record: Any) -> int | None:
 _RCV_TRANSFER_IN_FLIGHT = frozenset({"rcvAccepted", "rcvTransfer"})
 
 
+async def _release_after_read(
+    read_task: asyncio.Future[Any],
+    permit_cm: contextlib.AbstractAsyncContextManager[None],
+) -> None:
+    """Release one transfer permit only after its stalled read stops.
+
+    ``wait_for`` cancellation does not stop an already-running read, so
+    the deadline or a shutdown cancellation returns immediately while
+    this reaper keeps the permit held until the actual read finishes.
+    The concurrency limit therefore still counts the read that is still
+    running, and no replacement read can start in its place.
+    """
+    try:
+        await read_task
+    except Exception:  # nosec B110 - the stalled result is discarded
+        pass
+    finally:
+        await permit_cm.__aexit__(None, None, None)
+
+
 def _staged_filename(descriptor_name: str | None) -> str:
     """Sanitize one descriptor filename into the staged basename.
 
@@ -282,6 +303,10 @@ class SimplexChatAdapter(AdapterContract):
         # session's late awaits retire, since the worker writes the spill
         # before its late reply arrives.
         self._spill_reclaims: set[str] = set()
+        # Reapers holding transfer permits past their waiter's deadline or
+        # cancellation until the stalled read actually stops. Only a
+        # strong set keeps them alive long enough to release.
+        self._stalled_transfers: set[asyncio.Task[None]] = set()
 
     async def start(self, ctx: AdapterContext) -> None:
         if self.session is not None:
@@ -1377,6 +1402,12 @@ class SimplexChatAdapter(AdapterContract):
             return None
         return at_rest if owned else None
 
+    def _reap_after_read(self, read_task: asyncio.Future[Any], permit_cm: Any) -> None:
+        """Hand one held permit to a reaper until the actual read stops."""
+        reaper = asyncio.ensure_future(_release_after_read(read_task, permit_cm))
+        reaper.add_done_callback(self._stalled_transfers.discard)
+        self._stalled_transfers.add(reaper)
+
     def _unlink_spills(self) -> set[str]:
         """Best-effort reclamation of spills a late worker write may create.
 
@@ -1600,69 +1631,82 @@ class SimplexChatAdapter(AdapterContract):
         timeout = float(seam.policy.transfer_timeout_seconds)
         _, spill_dir = self._attachment_dirs()
         spill = spill_dir / uuid4().hex
+        permit_cm = seam.permits.acquire()
+        held = False
         try:
-            async with seam.permits.acquire():
-                reply = await asyncio.wait_for(
-                    session.call(
-                        "read_file",
-                        path=source_path,
-                        spill=str(spill),
-                        file_key=file_key,
-                        file_nonce=file_nonce,
-                        cap=max_bytes,
-                        contained_deadline=True,
-                    ),
-                    timeout=timeout,
+            try:
+                await permit_cm.__aenter__()
+            except AttachmentTransferPermitTimeoutError as exc:
+                return self._defer_or_exhaust(
+                    event, holder, provenance, f"permit acquisition: {exc}", discard
                 )
-                outcome = reply.get("outcome") if isinstance(reply, Mapping) else None
-                if outcome == "missing":
-                    # Gone at source: terminal, never retried.
-                    self.inbound_attachment_unavailable += 1
-                    return (
-                        self._event_with_unavailable(event, "content_missing"),
-                        None,
-                        None,
-                    )
-                if outcome != "verified":
-                    raise SessionError("SimpleX attachment read did not verify")
-                read_size = reply.get("size")
-                if type(read_size) is not int or read_size < 0:
-                    raise SessionError("SimpleX attachment read reply was malformed")
-                if read_size > max_bytes:
-                    self.inbound_attachment_unavailable += 1
-                    return (
-                        self._event_with_unavailable(event, "oversized"),
-                        None,
-                        discard,
-                    )
-                data = await asyncio.to_thread(spill.read_bytes)
-        except AttachmentTransferPermitTimeoutError as exc:
-            return self._defer_or_exhaust(
-                event, holder, provenance, f"permit acquisition: {exc}", discard
+            held = True
+            read_task = asyncio.ensure_future(
+                session.call(
+                    "read_file",
+                    path=source_path,
+                    spill=str(spill),
+                    file_key=file_key,
+                    file_nonce=file_nonce,
+                    cap=max_bytes,
+                    contained_deadline=True,
+                )
             )
-        except TimeoutError:
-            # The contained read was retired, not answered: the worker can
-            # still be inside the native read and writes its spill before
-            # the late reply. The finally below cannot remove a file that
-            # does not exist yet, so the path joins the cycle's reclaim
-            # set until the session's late awaits retire.
-            self._spill_reclaims.add(str(spill))
-            return self._defer_or_exhaust(
-                event, holder, provenance, "attachment transfer timed out", discard
-            )
-        except asyncio.CancelledError:
-            # Shutdown cancellation unwinds the waiter while the worker's
-            # contained read keeps running: its late write lands after
-            # this caller is gone, so the path joins the reclaim set for
-            # the stop pass, then the cancellation propagates.
-            self._spill_reclaims.add(str(spill))
-            raise
+            try:
+                reply = await asyncio.wait_for(
+                    asyncio.shield(read_task), timeout=timeout
+                )
+            except TimeoutError:
+                # The deadline cancels the waiter, not the read: the worker
+                # stays inside the native read and writes its spill before
+                # the late reply nobody waits for. The held permit joins a
+                # reaper that releases it once the actual read stops, so
+                # the cap keeps counting the stalled transfer, and the
+                # spill path joins the reclaim set for the drain and stop
+                # passes, which alone can retire it.
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                self._spill_reclaims.add(str(spill))
+                return self._defer_or_exhaust(
+                    event, holder, provenance, "attachment transfer timed out", discard
+                )
+            except asyncio.CancelledError:
+                # Shutdown cancellation also leaves the read running: hand
+                # it the permit exactly as on deadline, then propagate.
+                held = False
+                self._reap_after_read(read_task, permit_cm)
+                self._spill_reclaims.add(str(spill))
+                raise
+            outcome = reply.get("outcome") if isinstance(reply, Mapping) else None
+            if outcome == "missing":
+                # Gone at source: terminal, never retried.
+                self.inbound_attachment_unavailable += 1
+                return (
+                    self._event_with_unavailable(event, "content_missing"),
+                    None,
+                    None,
+                )
+            if outcome != "verified":
+                raise SessionError("SimpleX attachment read did not verify")
+            read_size = reply.get("size")
+            if type(read_size) is not int or read_size < 0:
+                raise SessionError("SimpleX attachment read reply was malformed")
+            if read_size > max_bytes:
+                self.inbound_attachment_unavailable += 1
+                return (
+                    self._event_with_unavailable(event, "oversized"),
+                    None,
+                    discard,
+                )
+            data = await asyncio.to_thread(spill.read_bytes)
         except (SessionError, ValueError, OSError) as exc:
             self._spill_reclaims.add(str(spill))
             return self._defer_or_exhaust(
                 event, holder, provenance, f"attachment read failed: {exc}", discard
             )
         finally:
+            if held:
+                await permit_cm.__aexit__(None, None, None)
             await asyncio.to_thread(spill.unlink, True)
         content = InboundAttachmentContent(data=data, declared_size=declared_size)
         self.inbound_attachment_retained += 1
@@ -2290,13 +2334,37 @@ class SimplexChatAdapter(AdapterContract):
         )
 
     async def _load_attachment(self, seam: Any, event_id: str, content_ref: str) -> Any:
-        """Load one event's retained bytes under a permit and the deadline."""
+        """Load one event's retained bytes under a permit and the deadline.
+
+        The deadline and a shutdown cancellation cancel the waiter, not
+        the load: the held permit joins a reaper that releases it once the
+        actual load stops, so the concurrency cap keeps counting the
+        stalled transfer.
+        """
         timeout = float(seam.policy.transfer_timeout_seconds)
-        async with seam.permits.acquire():
-            stored = await asyncio.wait_for(
-                seam.content.load_for_event(event_id, content_ref),
-                timeout=timeout,
+        permit_cm = seam.permits.acquire()
+        held = False
+        try:
+            await permit_cm.__aenter__()
+            held = True
+            load_task = asyncio.ensure_future(
+                seam.content.load_for_event(event_id, content_ref)
             )
+            try:
+                stored = await asyncio.wait_for(
+                    asyncio.shield(load_task), timeout=timeout
+                )
+            except TimeoutError:
+                held = False
+                self._reap_after_read(load_task, permit_cm)
+                raise
+            except asyncio.CancelledError:
+                held = False
+                self._reap_after_read(load_task, permit_cm)
+                raise
+        finally:
+            if held:
+                await permit_cm.__aexit__(None, None, None)
         max_bytes = seam.policy.max_attachment_bytes
         if stored.size_bytes > max_bytes:
             # Core never retains oversize, so this is a belt: refuse before
