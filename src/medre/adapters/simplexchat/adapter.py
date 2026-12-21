@@ -292,6 +292,7 @@ class SimplexChatAdapter(AdapterContract):
         self.pending_edit_drops = 0
         self.inbound_attachment_retained = 0
         self.inbound_attachment_unavailable = 0
+        self.inbound_scratch_cleanup_failures = 0
         self.inbound_attachment_deferred = 0
         self.outbound_attachment_transfers = 0
         self.outbound_staged_swept = 0
@@ -1325,8 +1326,19 @@ class SimplexChatAdapter(AdapterContract):
                 # and a terminal unavailable descriptor will never read
                 # them. The at-rest native copy under the adapter's state
                 # directory is scratch either way; a failed admission
-                # leaves it in place for the replaying record.
-                await asyncio.to_thread(discard.unlink, True)
+                # leaves it in place for the replaying record. Removal is
+                # best-effort: admission already succeeded, so a deletion
+                # refusal must not skip the processed-ID write and strand
+                # this record on the same failed unlink every retry — the
+                # scratch file stays behind under the state directory.
+                try:
+                    await asyncio.to_thread(discard.unlink, True)
+                except OSError as exc:
+                    self.inbound_scratch_cleanup_failures += 1
+                    if self.ctx is not None:
+                        self.ctx.logger.warning(
+                            "simplexchat kept receive scratch %s: %s", discard, exc
+                        )
             if event.event_kind == "message.created" or carry_created:
                 # Created-admission evidence: only a decoded, admitted
                 # message.created proves prior visibility. Codec-excluded
@@ -1707,7 +1719,15 @@ class SimplexChatAdapter(AdapterContract):
         finally:
             if held:
                 await permit_cm.__aexit__(None, None, None)
-            await asyncio.to_thread(spill.unlink, True)
+            try:
+                await asyncio.to_thread(spill.unlink, True)
+            except OSError:
+                # A spill whose removal failed joins the reclaim set: the
+                # drain re-unlinks tracked paths every cycle, so the read
+                # already admitted while the file cannot outlive the
+                # adapter on a later pass — and a failed unlink here can
+                # never mask the decision this fetch returned.
+                self._spill_reclaims.add(str(spill))
         content = InboundAttachmentContent(data=data, declared_size=declared_size)
         self.inbound_attachment_retained += 1
         return event, content, discard

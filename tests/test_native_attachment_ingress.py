@@ -100,6 +100,83 @@ async def test_completed_transfer_admits_verified_plaintext_bytes(tmp_path):
         await stopped(adapter)
 
 
+async def test_receive_scratch_cleanup_failure_keeps_the_admission(
+    tmp_path, monkeypatch
+):
+    """A refused scratch deletion cannot strand an admitted record.
+
+    Admission already succeeded when the at-rest copy is discarded, so a
+    failed unlink must not skip the processed-ID write: the record would
+    otherwise retry into the same failed unlink forever. The scratch file
+    stays behind under the state directory and the refusal is counted.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    at_rest = Path(tmp_path / "state" / "attachments" / "rcv" / "22-7")
+    at_rest.parent.mkdir(parents=True, exist_ok=True)
+    at_rest.write_bytes(PAYLOAD)
+    session.files_by_path[str(at_rest)] = PAYLOAD
+    real_unlink = Path.unlink
+
+    def refusing_unlink(self, missing_ok=False):
+        if self == at_rest:
+            raise PermissionError(1, "Operation not permitted", str(self))
+        return real_unlink(self, missing_ok=missing_ok)
+
+    await started(adapter, ctx)
+    try:
+        monkeypatch.setattr(Path, "unlink", refusing_unlink)
+        session.incoming_event(file_complete_event(22, path=str(at_rest)))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        # The admitted record is consumed despite the failed cleanup: the
+        # processed-ID write lands and the refusal never retries.
+        await wait_until(lambda: adapter.inbox.contains("group:1", 22))
+        assert adapter.inbound_scratch_cleanup_failures == 1
+        assert await asyncio.to_thread(at_rest.exists)
+    finally:
+        monkeypatch.undo()
+        await stopped(adapter)
+
+
+async def test_spill_cleanup_failure_cannot_mask_the_fetch_outcome(
+    tmp_path, monkeypatch
+):
+    """A refused spill deletion joins the reclaim set instead of raising.
+
+    The spill removal runs in the fetch's finally, including on the
+    deferral and oversized paths: an undeletable spill keeps being
+    reclaimed through the drain's tracked passes rather than masking the
+    outcome this fetch returned.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    at_rest = str(tmp_path / "state" / "attachments" / "rcv" / "23-7")
+    Path(at_rest).parent.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(Path(at_rest).write_bytes, b"z" * 2000)
+    session.files_by_path[at_rest] = b"z" * 2000
+    real_unlink = Path.unlink
+    spill_seen: list[Path] = []
+
+    def refusing_unlink(self, missing_ok=False):
+        if self.parent.name == "spill":
+            spill_seen.append(self)
+            raise PermissionError(1, "Operation not permitted", str(self))
+        return real_unlink(self, missing_ok=missing_ok)
+
+    await started(adapter, ctx)
+    try:
+        monkeypatch.setattr(Path, "unlink", refusing_unlink)
+        session.incoming_event(file_complete_event(23, path=at_rest))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, _, attachment = admitted_event(ctx)
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+        assert descriptor.unavailable_reason == "oversized"
+        assert attachment is None
+        assert spill_seen, "the spill removal was attempted"
+        assert adapter._spill_reclaims, "the refused spill stays tracked"
+    finally:
+        monkeypatch.undo()
+        await stopped(adapter)
+
+
 async def test_invitation_within_budget_accepts_then_reads(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
     seed_transfer(session)
