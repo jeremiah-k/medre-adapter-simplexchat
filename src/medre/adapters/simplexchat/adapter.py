@@ -2010,6 +2010,7 @@ class SimplexChatAdapter(AdapterContract):
         # its unsent reservation releases for a replayable retry instead of
         # sealing an unknown-acceptance verdict over a send that never left.
         submitted = False
+        quote_lookup_pending = False
         try:
             reserved, native_id = self.ledger.reserve(
                 provenance,
@@ -2027,12 +2028,14 @@ class SimplexChatAdapter(AdapterContract):
                 # Seal both permitted outcomes before consulting native state.
                 # Accepted reservations bypass this check and never send again.
                 if quoted_item_id is not None:
+                    quote_lookup_pending = True
                     available = await self.session.call(
                         "quote_target",
                         chat_type=kind,
                         chat_id=number,
                         item_id=quoted_item_id,
                     )
+                    quote_lookup_pending = False
                     if type(available) is not bool:
                         raise ValueError("Invalid native quote lookup result")
                     if not available:
@@ -2171,6 +2174,11 @@ class SimplexChatAdapter(AdapterContract):
                     self.outbound_attachment_transfers += 1
                 self.ledger.accepted(provenance, native_id)
         except asyncio.CancelledError as exc:
+            if quote_lookup_pending:
+                # The quote lookup is part of the sealed native-quote handoff:
+                # a cancellation during lookup retains the reservation rather
+                # than rewriting the attempt as unsent.
+                raise
             if submitted and not isinstance(exc, PreWriteCancellation):
                 # Cancellation after the trigger may have reached the native
                 # queue: keep the reservation so the retry resolves through

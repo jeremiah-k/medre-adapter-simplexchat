@@ -1,5 +1,6 @@
 """Native SimpleX quote reservations are immutable across retries and restarts."""
 
+import asyncio
 import json
 
 import pytest
@@ -85,6 +86,51 @@ async def test_uncertain_quote_is_not_resent_after_restart(config, context):
         with pytest.raises(AdapterPermanentError):
             await adapter.deliver(rendered(attempt(2), payload=quote_payload(ref)))
         assert not second.sent
+    finally:
+        await adapter.stop()
+
+
+async def test_cancelled_quote_lookup_retains_the_reservation(config, context):
+    """Cancellation during the native quote lookup keeps the sealed claim.
+
+    The reservation seals the candidate and readable fallback before the
+    native lookup; cancelling that lookup leaves the handoff uncertain
+    rather than releasing an attempt whose lookup was already in flight.
+    """
+    session = NativeSession(config)
+    original_call = session.call
+    lookup_started = asyncio.Event()
+
+    async def blocked_call(op, **args):
+        if op == "quote_target":
+            lookup_started.set()
+            await asyncio.Event().wait()
+        return await original_call(op, **args)
+
+    session.call = blocked_call
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    await adapter.start(context[0])
+    try:
+        ref = adapter.codec.reference("group:1", 19)
+        payload = quote_payload(ref)
+        task = asyncio.create_task(
+            adapter.deliver(rendered(attempt(), payload=payload))
+        )
+        await asyncio.wait_for(lookup_started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not session.sent
+        reserved, native_id = adapter.ledger.reserve(
+            attempt(),
+            "group:1",
+            "Rendered message",
+            reply_ref=ref,
+            fallback_text=payload["reply_fallback_text"],
+        )
+        assert reserved is False and native_id is None
+        count = adapter.ledger.db.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0]
+        assert count == 1
     finally:
         await adapter.stop()
 
