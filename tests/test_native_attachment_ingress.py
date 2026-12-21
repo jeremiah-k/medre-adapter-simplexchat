@@ -391,8 +391,11 @@ async def test_lying_declared_size_admits_oversized_from_the_capped_read(tmp_pat
     session.files_by_path[at_rest] = b"z" * 2000
     await started(adapter, ctx)
     try:
-        session.incoming_event(file_complete_event(32, path=at_rest))
+        # The seeded at-rest copy must exist before the completion is
+        # queued: the yield lets the adapter admit and delete the scratch
+        # before this probe runs, so the existence check belongs here.
         assert await asyncio.to_thread(Path(at_rest).exists)
+        session.incoming_event(file_complete_event(32, path=at_rest))
         await wait_until(lambda: ctx.admit_inbound.await_count == 1)
         event, _, attachment = admitted_event(ctx)
         assert attachment is None
