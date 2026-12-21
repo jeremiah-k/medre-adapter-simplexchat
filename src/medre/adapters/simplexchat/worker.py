@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
@@ -184,6 +185,93 @@ async def chat_item_versions(
     return {"outcome": "verified", "version": newest}
 
 
+def _native_file_well_formed(file: Any) -> bool:
+    """Whether one chat item's CIFile carries the identity the owner needs.
+
+    The pinned 7.1.3 SDK types the field as ``{fileId, fileName, fileSize,
+    fileStatus, fileProtocol, ...}``; a row without a usable integer id, a
+    non-empty name, a nonnegative declared size and a tagged status is
+    malformed wire data and stays out of the owner's queue.
+    """
+    if not isinstance(file, dict):
+        return False
+    file_id = file.get("fileId")
+    if type(file_id) is not int or not 1 <= file_id <= 2**63 - 1:
+        return False
+    if not isinstance(file.get("fileName"), str) or not file["fileName"]:
+        return False
+    file_size = file.get("fileSize")
+    if type(file_size) is not int or file_size < 0:
+        return False
+    status = file.get("fileStatus")
+    return isinstance(status, dict) and isinstance(status.get("type"), str)
+
+
+async def receive_file(api: Any, *, file_id: int, destination: str) -> dict[str, Any]:
+    """Accept one native file transfer into a controlled destination path.
+
+    The command string is the SDK's own ``ReceiveFile`` serialization; the
+    destination argument keeps received bytes inside the adapter's state
+    directory instead of the client's default files folder. ``accepted``
+    starts the client-managed chunked transfer; the owner learns the
+    outcome through the later ``rcvFileComplete`` event, so this call never
+    waits on the network.
+    """
+    from simplex_chat.types import CC
+
+    if type(file_id) is not int or not 1 <= file_id <= 2**63 - 1:
+        raise ValueError("Invalid native file identity")
+    if not isinstance(destination, str) or not os.path.isabs(destination):
+        raise ValueError("Invalid native file destination")
+    response = await api.send_chat_cmd(
+        CC.ReceiveFile_cmd_string(
+            {"fileId": file_id, "userApprovedRelays": True, "filePath": destination}
+        )
+    )
+    if isinstance(response, dict) and response.get("type") == "rcvFileAccepted":
+        return {"outcome": "accepted"}
+    if (
+        isinstance(response, dict)
+        and response.get("type") == "rcvFileAcceptedSndCancelled"
+    ):
+        return {"outcome": "cancelled"}
+    return {"outcome": "failed"}
+
+
+async def read_file(
+    api: Any,
+    *,
+    path: str,
+    spill: str,
+    file_key: str | None = None,
+    file_nonce: str | None = None,
+) -> dict[str, Any]:
+    """Read one completed native file's plaintext bytes to a spill path.
+
+    At-rest encrypted sources go through the SDK's ``chat_read_file``
+    helper with the completed item's crypto arguments; plain sources are
+    read directly. Bytes never cross the RPC line — the reply reports only
+    the measured size and the spill path the caller consumes and removes.
+    """
+    del api
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise ValueError("Invalid native file path")
+    if not isinstance(spill, str) or not os.path.isabs(spill):
+        raise ValueError("Invalid native spill path")
+    if (file_key is None) != (file_nonce is None):
+        raise ValueError("Invalid native file crypto scope")
+    if file_key is not None:
+        from simplex_chat import core
+
+        data = await core.chat_read_file(
+            path, {"fileKey": file_key, "fileNonce": file_nonce}
+        )
+    else:
+        data = await asyncio.to_thread(Path(path).read_bytes)
+    await asyncio.to_thread(Path(spill).write_bytes, data)
+    return {"outcome": "verified", "size": len(data)}
+
+
 async def chat_history_page(
     api: Any, *, chat_type: str, chat_id: int, before: int | None, count: int
 ) -> dict[str, Any]:
@@ -266,6 +354,14 @@ class NativeEvents:
         kind = event.get("type")
         if kind == "newChatItems":
             rows, deletions = event["chatItems"], False
+        elif kind == "rcvFileComplete":
+            # A completed transfer: the finished AChatItem re-enters the
+            # same record path as an ordinary received row, so the owner's
+            # decode and admission see one shape for both arrival routes.
+            record = event.get("chatItem")
+            rows, deletions = (
+                [record] if isinstance(record, dict) else []
+            ), False
         elif kind == "chatItemUpdated":
             if event["chatItem"]["chatItem"]["meta"].get("itemEdited") is not True:
                 return False
@@ -315,11 +411,17 @@ class NativeEvents:
                 # full-delete moderation rewrites it to rcvModerated.
                 if content.get("type") not in {"rcvMsgContent", "rcvModerated"}:
                     continue
-            elif (
-                content.get("type") != "rcvMsgContent"
-                or item.get("file") is not None
-                or content["msgContent"].get("type") != "text"
-            ):
+            elif content.get("type") != "rcvMsgContent":
+                continue
+            elif item.get("file") is not None:
+                # A received file carrier rides its CIFile: identity,
+                # declared size and status live there, and the message
+                # text is its caption. Well-formed rows always forward;
+                # the owner decides acceptance, terminal shapes and
+                # admission.
+                if not _native_file_well_formed(item["file"]):
+                    continue
+            elif content["msgContent"].get("type") != "text":
                 continue
             size = len(json.dumps(record).encode("utf-8"))
             if len(self.records) >= 256 or self.size + size > 1024 * 1024:
@@ -436,6 +538,20 @@ async def main() -> None:
                             chat_type=args["chat_type"],
                             chat_id=args["chat_id"],
                             item_id=args["item_id"],
+                        )
+                    elif operation == "receive_file":
+                        result = await receive_file(
+                            api,
+                            file_id=args["file_id"],
+                            destination=args["destination"],
+                        )
+                    elif operation == "read_file":
+                        result = await read_file(
+                            api,
+                            path=args["path"],
+                            spill=args["spill"],
+                            file_key=args.get("file_key"),
+                            file_nonce=args.get("file_nonce"),
                         )
                     elif operation == "send":
                         quote = args.get("quoted_item_id")

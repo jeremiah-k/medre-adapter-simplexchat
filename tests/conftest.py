@@ -7,6 +7,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 from medre.core.contracts.adapter import AdapterContext
+from medre.core.ingress.content import (
+    AttachmentContentUnavailableError,
+    StoredAttachmentContent,
+)
 from medre.core.events.delivery import DeliveryAttemptProvenance
 from medre.core.rendering.renderer import RenderingResult
 
@@ -77,6 +81,65 @@ def deleted_item(number=20, deleted_type="deleted", deleted_by=None, **updates):
     row["meta"].update({"updatedAt": UPDATED_AT, "itemDeleted": marker})
     row.update(updates)
     return row
+
+
+# A CIFile as the pinned 7.1.3 SDK emits it: identity, declared size and
+# status ride the item's `file` field; a completed transfer carries the
+# at-rest `fileSource` the worker reads through.
+def native_file(
+    file_id=7,
+    name="report.pdf",
+    size=64,
+    status="rcvInvitation",
+    source=None,
+    **updates,
+):
+    file: dict[str, object] = {
+        "fileId": file_id,
+        "fileName": name,
+        "fileSize": size,
+        "fileStatus": {"type": status},
+        "fileProtocol": "XFTP",
+    }
+    if source is not None:
+        file["fileSource"] = source
+    file.update(updates)
+    return file
+
+
+def file_item(number=20, *, text="", content_type="file", **file_updates):
+    """One received chat item carrying a file, invitation-shaped by default."""
+    return item(
+        number,
+        file=native_file(**file_updates),
+        content={
+            "type": "rcvMsgContent",
+            "msgContent": {"type": content_type, "text": text},
+        },
+    )
+
+
+def completed_file(number=20, *, path, text="", crypto=None, **updates):
+    """One completed received file: rcvComplete with the at-rest source."""
+    source: dict[str, object] = {"filePath": str(path)}
+    if crypto is not None:
+        source["cryptoArgs"] = crypto
+    return file_item(
+        number,
+        text=text,
+        status="rcvComplete",
+        source=source,
+        **updates,
+    )
+
+
+def file_complete_event(number=20, user=1, **updates):
+    """The pinned rcvFileComplete event: user plus the finished AChatItem."""
+    return {
+        "type": "rcvFileComplete",
+        "user": {"userId": user},
+        "chatItem": {"chatInfo": info(), "chatItem": completed_file(number, **updates)},
+    }
 
 
 def version(number=41, text="Edited body", **updates):
@@ -156,6 +219,99 @@ def rendered(provenance=None, **updates):
     )
 
 
+class StoredContent:
+    """Association-scoped retained-content access stub for seam tests."""
+
+    def __init__(self):
+        self.blobs = {}
+        self.refusals = {}
+
+    def retain(self, event_id, content_ref, data):
+        self.blobs[(event_id, content_ref)] = data
+
+    def refuse(self, content_ref, reason):
+        self.refusals[content_ref] = reason
+
+    async def load_for_event(self, event_id, content_ref):
+        reason = self.refusals.get(content_ref)
+        if reason is not None:
+            raise AttachmentContentUnavailableError(
+                f"refused {content_ref}", reason=reason
+            )
+        data = self.blobs.get((event_id, content_ref))
+        if data is None:
+            raise AttachmentContentUnavailableError(
+                f"missing {content_ref}", reason="content_missing"
+            )
+        return StoredAttachmentContent(
+            content_ref=content_ref, size_bytes=len(data), data=data
+        )
+
+
+def stored_content_stub(*blobs):
+    """A seam content stub that retains the given byte payloads in order."""
+    content = StoredContent()
+    for index, data in enumerate(blobs):
+        content.blobs[("evt-file", "sha256:" + "ab" * 32)] = data
+    return content
+
+
+def attachment_seam(
+    *,
+    enabled=True,
+    max_attachment_bytes=1024,
+    transfer_timeout_seconds=2.0,
+    max_concurrent=1,
+    content=None,
+):
+    from medre.core.ingress.content import (
+        AttachmentPolicyState,
+        AttachmentRuntimeSeam,
+        AttachmentTransferPermits,
+    )
+
+    policy = AttachmentPolicyState(
+        enabled=enabled,
+        max_attachment_bytes=max_attachment_bytes,
+        transfer_timeout_seconds=transfer_timeout_seconds,
+    )
+    return AttachmentRuntimeSeam(
+        policy=policy,
+        permits=AttachmentTransferPermits(
+            max_concurrent=max_concurrent,
+            acquire_timeout_seconds=min(transfer_timeout_seconds, 1.0),
+        ),
+        content=content if content is not None else StoredContent(),
+    )
+
+
+def context_with(attachments=None):
+    """An AdapterContext whose seam matches the one under test."""
+
+    def build():
+        checkpoints = {}
+
+        async def commit(stream, cursor, metadata):
+            checkpoints[stream] = SimpleNamespace(cursor=cursor, metadata_json=metadata)
+
+        return (
+            AdapterContext(
+                "sx",
+                AsyncMock(),
+                logging.getLogger("simplex-test"),
+                lambda: NOW,
+                asyncio.Event(),
+                admit_inbound=AsyncMock(),
+                load_checkpoint=AsyncMock(side_effect=lambda key: checkpoints.get(key)),
+                commit_checkpoint=AsyncMock(side_effect=commit),
+                attachments=attachments,
+            ),
+            checkpoints,
+        )
+
+    return build
+
+
 async def wait_until(predicate):
     async with asyncio.timeout(3):
         loop = asyncio.get_running_loop()
@@ -189,7 +345,16 @@ class NativeSession:
         self.started = False
         self.closed = False
         self.sent = []
+        self.sent_files = []
         self.fail_send = False
+        # Native file-transfer surface: pending incoming files by id, and
+        # the bytes each completed at-rest source path holds.
+        self.pending_files = {}
+        self.files_by_path = {}
+        self.fail_receive = False
+        self.fail_read = False
+        self.receive_calls = []
+        self.read_calls = []
         # A hard-deleted history row: the store stops returning it, and a
         # `before` pagination anchor naming it fails with the store's
         # chatItemNotFound. The count is the number of successful anchor
@@ -271,23 +436,53 @@ class NativeSession:
             self.sent.append(args)
             if self.fail_send:
                 raise RuntimeError("native outcome unknown")
-            return [
-                {
-                    "chatInfo": info(),
-                    "chatItem": item(
-                        100,
-                        chatDir={"type": "groupSnd"},
-                        content={
-                            "type": "sndMsgContent",
-                            "msgContent": {"type": "text", "text": args["text"]},
-                        },
-                    ),
+            media = args.get("file_path") is not None
+            if media:
+                self.sent_files.append(args)
+            msg_content: dict[str, object] = (
+                {"type": "file", "text": args["text"]}
+                if media
+                else {"type": "text", "text": args["text"]}
+            )
+            native_item = item(
+                100,
+                chatDir={"type": "groupSnd"},
+                content={"type": "sndMsgContent", "msgContent": msg_content},
+            )
+            if media:
+                native_item["file"] = {
+                    "fileId": 900,
+                    "fileName": "sent.bin",
+                    "fileSize": 4,
+                    "fileStatus": {"type": "sndStored"},
+                    "fileProtocol": "XFTP",
                 }
-            ]
+            return [{"chatInfo": info(), "chatItem": native_item}]
+        if op == "receive_file":
+            self.receive_calls.append(args)
+            if self.fail_receive:
+                raise RuntimeError("native acceptance failed")
+            destination = args["destination"]
+            payload = self.pending_files.get(args["file_id"], b"")
+            self.files_by_path[str(destination)] = payload
+            return {"outcome": "accepted"}
+        if op == "read_file":
+            self.read_calls.append(args)
+            if self.fail_read:
+                raise RuntimeError("native read failed")
+            payload = self.files_by_path.get(args["path"])
+            if payload is None:
+                raise RuntimeError("missing native file")
+            Path(args["spill"]).write_bytes(payload)
+            return {"outcome": "verified", "size": len(payload)}
         raise AssertionError(op)
 
     def incoming(self, row):
         self.versions.setdefault(row["meta"]["itemId"], [baseline_version(row)])
         self.rows.append(row)
         self.events.append({"chatInfo": info(), "chatItem": row})
+        self.wake.set()
+
+    def incoming_event(self, native_event):
+        self.events.append(native_event)
         self.wake.set()

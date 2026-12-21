@@ -1,0 +1,98 @@
+"""Worker file-transfer operations against the pinned 7.1.3 wheel surface.
+
+Acceptance reuses the SDK's own ``ReceiveFile`` command serialization
+(``/freceive <id> approved_relays=on <destination>``); reading reuses the
+SDK's ``chat_read_file`` helper when the completed file carries at-rest
+crypto arguments and a plain disk read otherwise. Bytes never cross the RPC
+line: reads spill to a caller-supplied path and report only the measured
+size.
+"""
+
+from pathlib import Path
+
+import pytest
+
+pytestmark = [pytest.mark.simplexchat_sdk, pytest.mark.timeout(120)]
+
+
+class FakeApi:
+    def __init__(self, response=None, error=None):
+        self.response = response
+        self.error = error
+        self.commands = []
+
+    async def send_chat_cmd(self, command):
+        self.commands.append(command)
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+
+async def test_receive_file_uses_the_sdk_command_with_the_destination():
+    from medre.adapters.simplexchat.worker import receive_file
+
+    api = FakeApi(response={"type": "rcvFileAccepted"})
+    result = await receive_file(api, file_id=5, destination="/state/rcv/9-5")
+    assert result == {"outcome": "accepted"}
+    (command,) = api.commands
+    assert command.startswith("/freceive 5 approved_relays=on")
+    assert command.endswith(" /state/rcv/9-5")
+
+
+async def test_receive_file_reports_sender_cancellation_and_failure():
+    from medre.adapters.simplexchat.worker import receive_file
+
+    cancelled = await receive_file(
+        FakeApi(response={"type": "rcvFileAcceptedSndCancelled"}),
+        file_id=5,
+        destination="/state/rcv/9-5",
+    )
+    assert cancelled == {"outcome": "cancelled"}
+    rejected = await receive_file(
+        FakeApi(response={"type": "chatCmdError"}),
+        file_id=5,
+        destination="/state/rcv/9-5",
+    )
+    assert rejected == {"outcome": "failed"}
+    with pytest.raises(ValueError, match="native file identity"):
+        await receive_file(FakeApi(), file_id="5", destination="/state/rcv/9-5")
+
+
+async def test_read_file_reads_plain_files_to_the_spill_path(tmp_path: Path):
+    from medre.adapters.simplexchat.worker import read_file
+
+    source = tmp_path / "native.bin"
+    source.write_bytes(b"plain-bytes")
+    spill = tmp_path / "spill.bin"
+    result = await read_file(
+        FakeApi(), path=str(source), spill=str(spill), file_key=None, file_nonce=None
+    )
+    assert result == {"outcome": "verified", "size": 11}
+    assert spill.read_bytes() == b"plain-bytes"
+
+
+async def test_read_file_decrypts_at_rest_sources_through_the_sdk(
+    tmp_path: Path, monkeypatch
+):
+    import simplex_chat.core as sdk_core
+
+    from medre.adapters.simplexchat.worker import read_file
+
+    calls = {}
+
+    async def fake_read(path, args):
+        calls["args"] = (path, args)
+        return b"decrypted-bytes"
+
+    monkeypatch.setattr(sdk_core, "chat_read_file", fake_read)
+    spill = tmp_path / "spill.bin"
+    result = await read_file(
+        FakeApi(),
+        path="/state/rcv/9-5",
+        spill=str(spill),
+        file_key="AQ==",
+        file_nonce="Bg==",
+    )
+    assert result == {"outcome": "verified", "size": 15}
+    assert calls["args"][1] == {"fileKey": "AQ==", "fileNonce": "Bg=="}
+    assert spill.read_bytes() == b"decrypted-bytes"
