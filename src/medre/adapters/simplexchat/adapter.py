@@ -178,6 +178,12 @@ _STAGED_SWEEP_SECONDS = 60.0
 # pinning the drain's event polling behind a long stretch of lookups.
 _STAGED_SWEEP_MAX_ROWS = 32
 _STAGED_SWEEP_MAX_SECONDS = 10.0
+# A late contained read may still retire legitimately: its worker can
+# stay blocked for up to one transfer timeout beyond the read's command
+# deadline, so the drain waits several command timeouts plus one
+# transfer timeout before giving up on the reply and stopping the owner
+# for restart discovery.
+_LATE_REPLY_GRACE_TIMEOUTS = 3
 # The combined live-admission buffer's record bound. The native queue
 # bounds its own memory at the same record count; the adapter's drain can
 # outrun that guard, so the combined pending buffer carries the bound
@@ -270,6 +276,7 @@ class SimplexChatAdapter(AdapterContract):
         self.outbound_staged_swept = 0
         self._next_staged_sweep = 0.0
         self._sweep_cursor = 0
+        self._late_wait_since: float | None = None
         # Spill paths whose contained read abandoned them while the worker
         # may still have been executing: re-unlinked every cycle until the
         # session's late awaits retire, since the worker writes the spill
@@ -1771,6 +1778,23 @@ class SimplexChatAdapter(AdapterContract):
             )
         return version_id, row
 
+    def _late_reply_grace_seconds(self) -> float:
+        """Seconds a never-retiring late read may pin the drain degraded.
+
+        A contained read times out after ``command_timeout_seconds`` and
+        its worker may stay blocked for up to a transfer timeout beyond
+        that; several command timeouts plus one transfer timeout bounds
+        the wait a legitimately retiring read needs. Past it the read is
+        stuck, and only restart discovery recovers the drain.
+        """
+        seam = self.ctx.attachments if self.ctx is not None else None
+        transfer = (
+            float(seam.policy.transfer_timeout_seconds) if seam is not None else 0.0
+        )
+        return (
+            _LATE_REPLY_GRACE_TIMEOUTS * self.config.command_timeout_seconds + transfer
+        )
+
     async def _run(self) -> None:
         epoch = self._health_epoch
         session = self.session
@@ -1780,6 +1804,10 @@ class SimplexChatAdapter(AdapterContract):
         admission_blocked = False
         while True:
             session.wake.clear()
+            if not session.late_awaits:
+                # No late read is outstanding: the next refused poll
+                # starts a fresh late-read grace.
+                self._late_wait_since = None
             if self._spill_reclaims:
                 # A timed-out contained read can still write its spill
                 # after this caller's own unlink: re-reclaim every cycle
@@ -1901,7 +1929,19 @@ class SimplexChatAdapter(AdapterContract):
                     # serial loop. One slow attachment read must not stop
                     # the owner — stay degraded and let the poll interval
                     # bring the next cycle, by which time the reply may
-                    # have retired the read and unblocked the queue.
+                    # have retired the read and unblocked the queue. A
+                    # read that never retires is a stuck worker no poll
+                    # interval can unblock: past the grace, stop the
+                    # owner so restart discovery recovers the drain.
+                    now = time.monotonic()
+                    if self._late_wait_since is None:
+                        self._late_wait_since = now
+                    within_grace = (
+                        now - self._late_wait_since < self._late_reply_grace_seconds()
+                    )
+                else:
+                    within_grace = False
+                if within_grace:
                     self._set_state("degraded", epoch=epoch)
                 else:
                     self._set_state("failed", epoch=epoch)

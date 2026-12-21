@@ -34,7 +34,7 @@ from medre.adapters.simplexchat.adapter import SimplexChatAdapter
 PAYLOAD = b"attachment-plaintext"
 
 
-def make_adapter(tmp_path, seam=None, session=None):
+def make_adapter(tmp_path, seam=None, session=None, **config_overrides):
     from medre.adapters.simplexchat.config import SimplexChatConfig
 
     prefix = tmp_path / "profile"
@@ -46,6 +46,7 @@ def make_adapter(tmp_path, seam=None, session=None):
         chats=("group:1",),
         relay_prefix="",
         poll_interval_seconds=0.01,
+        **config_overrides,
     )
     session = session if session is not None else NativeSession(config)
     ctx, _ = context_with(attachments=seam)()
@@ -408,6 +409,32 @@ async def test_deferred_read_refuses_the_poll_without_stopping_the_owner(tmp_pat
         await wait_until(lambda: ctx.admit_inbound.await_count == 1)
         _, _, attachment = admitted_event(ctx)
         assert attachment is not None and attachment.data == PAYLOAD
+    finally:
+        await stopped(adapter)
+
+
+async def test_late_read_that_never_retires_stops_the_owner_after_a_grace(tmp_path):
+    """A contained read whose reply never lands stops the owner eventually.
+
+    The refused polls would otherwise pin the drain degraded forever: a
+    late reply that never retires queues nothing and nothing recovers
+    it. The drain degrades through a grace sized from the configured
+    command and transfer timeouts, then takes the failed path so restart
+    discovery recovers the records the stuck poll never admitted.
+    """
+    adapter, session, ctx = make_adapter(
+        tmp_path,
+        attachment_seam(transfer_timeout_seconds=0.05),
+        command_timeout_seconds=0.1,
+    )
+    await started(adapter, ctx)
+    try:
+        session.late_awaits.add("0" * 32)
+        await wait_until(lambda: adapter.state == "degraded")
+        # Within the grace, refused polls degrade without stopping the owner.
+        assert not session.closed
+        await wait_until(lambda: adapter.state == "failed")
+        assert session.closed
     finally:
         await stopped(adapter)
 
