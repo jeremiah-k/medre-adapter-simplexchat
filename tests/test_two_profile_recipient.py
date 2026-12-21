@@ -45,7 +45,7 @@ def _campaign_environment() -> dict[str, str]:
 
 
 async def test_two_profile_local_recipient_tier(tmp_path):
-    """One campaign execution covers all four two-profile cases."""
+    """One campaign execution covers all five two-profile cases."""
     import secrets
 
     environment = _campaign_environment()
@@ -77,3 +77,11 @@ async def test_two_profile_local_recipient_tier(tmp_path):
     assert len(cases["native_quote_target"]["observations"]) == 1
     assert cases["restart_continuation"]["new_sends"] == 0
     assert cases["transient_worker_admission"]["journal_entry"] is not None
+    assert cases["file_transfer"]["received_file_protocol"] == "smp"
+    assert (
+        cases["file_transfer"]["received_entry"]["file_sha256"]
+        == cases["file_transfer"]["sent_file_sha256"]
+    )
+    assert (
+        cases["file_transfer"]["oversize_refusal"]["unavailable_reason"] == "oversized"
+    )

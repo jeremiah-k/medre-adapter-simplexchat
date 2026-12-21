@@ -34,13 +34,43 @@ from typing import Any
 from urllib.parse import urlsplit
 
 FORMAT = "medre-simplex-two-profile-recipient-evidence"
-VERSION = 2
+VERSION = 3
 CASES = (
     "group_send_observed",
     "native_quote_target",
     "restart_continuation",
     "transient_worker_admission",
+    "file_transfer",
 )
+# Version 2 records keep their four text cases; version 3 adds the file
+# transfer. Version 1 is refused outright.
+TEXT_CASES = CASES[:-1]
+_REQUIRED_CASES = {2: TEXT_CASES, 3: CASES}
+# Version 3 adds one dedicated recipient-side worker lifecycle for the file
+# phase; version 2 records carry the two original workers only.
+_V2_TOP_KEYS = {
+    "format",
+    "version",
+    "core_commit",
+    "provider_commit",
+    "sdk_version",
+    "adapter_id",
+    "sender_profile_tag",
+    "recipient_profile_tag",
+    "sender_worker",
+    "recipient_worker",
+    "target_channel",
+    "recipient_target_channel",
+    "sibling_channels",
+    "recipient_sibling_channels",
+    "roster_member_sha256s",
+    "servers_local_only",
+    "provider_src_matches_pin",
+    "harness_commit",
+    "cases",
+}
+TOP_KEYS = {2: _V2_TOP_KEYS, 3: _V2_TOP_KEYS | {"file_worker"}}
+FILE_WORKER_KEYS = {"pid", "ready_ns", "stopped_ns"}
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 CHANNEL = re.compile(r"^group:[1-9][0-9]{0,18}$")
@@ -76,27 +106,38 @@ SENDER_WORKER_KEYS = {
     "stopped_ns",
 }
 RECIPIENT_WORKER_KEYS = {"pid", "ready_ns", "stopped_ns"}
-TOP_KEYS = {
-    "format",
-    "version",
-    "core_commit",
-    "provider_commit",
-    "sdk_version",
-    "adapter_id",
-    "sender_profile_tag",
-    "recipient_profile_tag",
-    "sender_worker",
-    "recipient_worker",
-    "target_channel",
-    "recipient_target_channel",
-    "sibling_channels",
-    "recipient_sibling_channels",
-    "roster_member_sha256s",
-    "servers_local_only",
-    "provider_src_matches_pin",
-    "harness_commit",
-    "cases",
+# Journal facts the record keeps for one byte-bearing file admission and one
+# descriptor-only refusal. Both are reduced copies of durable admission
+# entries: content stays in the private campaign directory, the record
+# carries identities, digests and policy facts only.
+FILE_RECEIPT_KEYS = {
+    "event_id",
+    "event_kind",
+    "channel",
+    "provenance",
+    "file_sha256",
+    "size_bytes",
+    "admitted_ns",
 }
+FILE_REFUSAL_KEYS = {
+    "event_id",
+    "event_kind",
+    "channel",
+    "provenance",
+    "declared_size",
+    "unavailable_reason",
+    "admitted_ns",
+}
+# Campaign attachment policy. The sender may stage large files; the
+# recipient's smaller budget is what the oversize refusal measures against.
+# The profiles provision no XFTP servers, so file bytes ride the one local
+# SMP server inline (native ``fileProtocol`` "smp"); an XFTP-shaped
+# transfer cannot qualify.
+SENDER_ATTACHMENT_BUDGET_BYTES = 8 * 1024 * 1024
+RECIPIENT_ATTACHMENT_BUDGET_BYTES = 1024 * 1024
+FILE_TRANSFER_BYTES = 64 * 1024
+FILE_OVERSIZE_BYTES = RECIPIENT_ATTACHMENT_BUDGET_BYTES + 128 * 1024
+ATTACHMENT_TRANSFER_TIMEOUT_SECONDS = 120.0
 CASE_KEYS: dict[str, set[str]] = {
     "group_send_observed": {
         "passed",
@@ -134,6 +175,23 @@ CASE_KEYS: dict[str, set[str]] = {
         "sent_text_sha256",
         "recipient_send_ns",
         "journal_entry",
+    },
+    "file_transfer": {
+        "passed",
+        "send_ns",
+        "sent_file_sha256",
+        "sent_file_size",
+        "ledger",
+        "expected_attempt",
+        "received_file_protocol",
+        "received_entry",
+        "oversize_send_ns",
+        "oversize_sent_file_sha256",
+        "oversize_sent_file_size",
+        "oversize_ledger",
+        "oversize_expected_attempt",
+        "oversize_refusal",
+        "max_recipient_attachment_bytes",
     },
 }
 
@@ -195,6 +253,7 @@ def template() -> dict[str, Any]:
         "recipient_profile_tag": "",
         "sender_worker": dict.fromkeys(sorted(SENDER_WORKER_KEYS)),
         "recipient_worker": dict.fromkeys(sorted(RECIPIENT_WORKER_KEYS)),
+        "file_worker": dict.fromkeys(sorted(FILE_WORKER_KEYS)),
         "target_channel": "",
         "recipient_target_channel": "",
         "sibling_channels": [],
@@ -241,6 +300,23 @@ def template() -> dict[str, Any]:
                 "recipient_send_ns": None,
                 "journal_entry": None,
             },
+            "file_transfer": {
+                "passed": False,
+                "send_ns": None,
+                "sent_file_sha256": "",
+                "sent_file_size": None,
+                "ledger": dict.fromkeys(sorted(LEDGER_KEYS)),
+                "expected_attempt": dict.fromkeys(sorted(ATTEMPT_KEYS)),
+                "received_file_protocol": "",
+                "received_entry": dict.fromkeys(sorted(FILE_RECEIPT_KEYS)),
+                "oversize_send_ns": None,
+                "oversize_sent_file_sha256": "",
+                "oversize_sent_file_size": None,
+                "oversize_ledger": dict.fromkeys(sorted(LEDGER_KEYS)),
+                "oversize_expected_attempt": dict.fromkeys(sorted(ATTEMPT_KEYS)),
+                "oversize_refusal": dict.fromkeys(sorted(FILE_REFUSAL_KEYS)),
+                "max_recipient_attachment_bytes": None,
+            },
         },
     }
 
@@ -285,17 +361,22 @@ def _check_shape(record: Any, errors: list[str]) -> bool:
     if not isinstance(record, dict):
         errors.append("Evidence must be one object")
         return False
-    if set(record) != TOP_KEYS:
+    version = record.get("version")
+    if type(version) is not int or version not in (2, 3):
+        errors.append("Unsupported evidence version")
+        return False
+    if set(record) != TOP_KEYS[version]:
         errors.append("Evidence must contain exactly the supported fields")
         return False
     if record.get("format") != FORMAT:
         errors.append("Unsupported evidence format")
-    if type(record.get("version")) is not int or record["version"] != VERSION:
-        errors.append("Unsupported evidence version")
-    for key, expected in (
+    workers = [
         ("sender_worker", SENDER_WORKER_KEYS),
         ("recipient_worker", RECIPIENT_WORKER_KEYS),
-    ):
+    ]
+    if version == 3:
+        workers.append(("file_worker", FILE_WORKER_KEYS))
+    for key, expected in workers:
         worker = record.get(key)
         if not isinstance(worker, dict) or set(worker) != expected:
             errors.append(f"{key} lifecycle must contain exactly the supported fields")
@@ -409,6 +490,38 @@ def _check_observation(
     return observation
 
 
+def _file_receipt_entry(
+    entries: list[dict[str, Any]], digest: str
+) -> dict[str, Any] | None:
+    """Reduce one byte-bearing file admission to the record's exact shape."""
+    for entry in entries:
+        if (
+            entry.get("event_kind") == "message.file"
+            and entry.get("file_sha256") == digest
+        ):
+            return {key: entry.get(key) for key in sorted(FILE_RECEIPT_KEYS)}
+    return None
+
+
+def _file_refusal_entry(
+    entries: list[dict[str, Any]], declared_size: int
+) -> dict[str, Any] | None:
+    """Reduce one descriptor-only oversize refusal to the record's shape.
+
+    An entry that also carries bytes is a completed transfer, never a
+    refusal, and stays excluded here even when its declared size matches.
+    """
+    for entry in entries:
+        if (
+            entry.get("event_kind") == "message.file"
+            and entry.get("file_sha256") is None
+            and entry.get("unavailable_reason") == "oversized"
+            and entry.get("declared_size") == declared_size
+        ):
+            return {key: entry.get(key) for key in sorted(FILE_REFUSAL_KEYS)}
+    return None
+
+
 def _check_ledger(ledger: Any, errors: list[str], label: str) -> None:
     if not isinstance(ledger, dict) or set(ledger) != LEDGER_KEYS:
         errors.append(f"{label}: unexpected ledger fields")
@@ -462,11 +575,13 @@ def _check_attempt(expected: Any, ledger: Any, errors: list[str], label: str) ->
 
 
 def _check_case_bindings(record: dict[str, Any], errors: list[str]) -> None:
+    required = _REQUIRED_CASES[record["version"]]
     cases = record.get("cases")
-    if not isinstance(cases, dict) or set(cases) != set(CASES):
-        errors.append("All four required two-profile cases must be present")
+    if not isinstance(cases, dict) or set(cases) != set(required):
+        count = "four" if record["version"] == 2 else "five"
+        errors.append(f"All {count} required two-profile cases must be present")
         return
-    if any(not isinstance(cases[name], dict) for name in CASES):
+    if any(not isinstance(cases[name], dict) for name in required):
         errors.append("All required cases must contain evidence objects")
         return
     recipient = record.get("recipient_worker") or {}
@@ -474,6 +589,9 @@ def _check_case_bindings(record: dict[str, Any], errors: list[str]) -> None:
     window_stop = recipient.get("stopped_ns")
     if type(window_start) is not int or type(window_stop) is not int:
         errors.append("Recipient observer lifecycle timestamps are required")
+    file_worker = record.get("file_worker") or {}
+    file_window_start = file_worker.get("ready_ns")
+    file_window_stop = file_worker.get("stopped_ns")
     known_observations: dict[tuple[str, int], str] = {}
     target = record.get("target_channel")
     recipient_target = record.get("recipient_target_channel")
@@ -534,6 +652,15 @@ def _check_case_bindings(record: dict[str, Any], errors: list[str]) -> None:
         for index, observation in enumerate(observations):
             if _check_observation(observation, errors, f"{label}[{index}]") is not None:
                 errors.append(f"{label}: a sibling destination received the message")
+
+    def covered_file(stamp: Any, label: str) -> None:
+        if type(stamp) is not int:
+            errors.append(f"{label}: a monotonic timestamp is required")
+            return
+        if type(file_window_start) is int and stamp < file_window_start:
+            errors.append(f"{label}: before the file worker was ready")
+        if type(file_window_stop) is int and stamp > file_window_stop:
+            errors.append(f"{label}: after the file worker stopped")
 
     group = cases.get("group_send_observed")
     if isinstance(group, dict):
@@ -841,6 +968,166 @@ def _check_case_bindings(record: dict[str, Any], errors: list[str]) -> None:
                     "transient_worker_admission: admission predates send or replacement"
                 )
 
+    file_case = cases.get("file_transfer")
+    if isinstance(file_case, dict):
+        if set(file_case) != CASE_KEYS["file_transfer"]:
+            errors.append("file_transfer: unexpected case fields")
+        if file_case.get("passed") is not True:
+            errors.append("file_transfer: recipient-side pass not recorded")
+        if file_worker.get("pid") in {
+            recipient.get("pid"),
+            sender_worker.get("pid"),
+            sender_worker.get("redrive_pid"),
+        }:
+            errors.append(
+                "file_transfer: the file worker must be an independent process"
+            )
+        if (
+            type(file_window_start) is not int
+            or type(window_stop) is not int
+            or file_window_start < window_stop
+        ):
+            errors.append(
+                "file_transfer: the file worker must follow the observer window"
+            )
+        budget = file_case.get("max_recipient_attachment_bytes")
+        if type(budget) is not int or budget <= 0:
+            errors.append("file_transfer: the recipient attachment budget is required")
+        sent_digest = file_case.get("sent_file_sha256")
+        sent_size = file_case.get("sent_file_size")
+        if not isinstance(sent_digest, str) or not SHA256.fullmatch(sent_digest or ""):
+            errors.append("file_transfer: sent file digest required")
+        if type(sent_size) is not int or sent_size <= 0:
+            errors.append("file_transfer: sent file size required")
+        elif type(budget) is int and sent_size > budget:
+            errors.append(
+                "file_transfer: the transferred file must stay within the recipient budget"
+            )
+        covered_file(file_case.get("send_ns"), "file_transfer send")
+        if (
+            type(file_case.get("send_ns")) is int
+            and type(sender_worker.get("redrive_ready_ns")) is int
+            and file_case["send_ns"] < sender_worker["redrive_ready_ns"]
+        ):
+            errors.append("file_transfer: send predates sender readiness")
+        _check_ledger(file_case.get("ledger"), errors, "file_transfer ledger")
+        _check_attempt(
+            file_case.get("expected_attempt"),
+            file_case.get("ledger"),
+            errors,
+            "file_transfer",
+        )
+        file_ledger = file_case.get("ledger")
+        if isinstance(file_ledger, dict) and file_ledger.get("channel") != target:
+            errors.append("file_transfer: ledger identity disagrees with the target")
+        if file_case.get("received_file_protocol") != "smp":
+            errors.append(
+                "file_transfer: qualification covers only the inline-SMP transfer path"
+            )
+        receipt = file_case.get("received_entry")
+        if not isinstance(receipt, dict):
+            errors.append(
+                "file_transfer: durable recipient admission record is required"
+            )
+        elif set(receipt) != FILE_RECEIPT_KEYS:
+            errors.append("file_transfer received_entry: unexpected fields")
+        else:
+            if receipt.get("event_kind") != "message.file":
+                errors.append(
+                    "file_transfer: the completed transfer must admit as a file event"
+                )
+            if receipt.get("channel") != recipient_target:
+                errors.append("file_transfer: admission on another channel")
+            if receipt.get("provenance") != "live":
+                errors.append(
+                    "file_transfer: recovered history never carries file bytes"
+                )
+            if receipt.get("file_sha256") != sent_digest:
+                errors.append(
+                    "file_transfer: admitted bytes differ from the staged bytes"
+                )
+            if type(receipt.get("size_bytes")) is not int or (
+                receipt["size_bytes"] != sent_size
+            ):
+                errors.append(
+                    "file_transfer: admitted size differs from the staged size"
+                )
+            admitted = receipt.get("admitted_ns")
+            if type(admitted) is not int:
+                errors.append("file_transfer: admission timestamp required")
+            elif (
+                type(file_case.get("send_ns")) is int
+                and admitted < file_case["send_ns"]
+            ):
+                errors.append("file_transfer: admission predates the send")
+            covered_file(admitted, "file_transfer admission")
+        oversize_digest = file_case.get("oversize_sent_file_sha256")
+        oversize_size = file_case.get("oversize_sent_file_size")
+        if not isinstance(oversize_digest, str) or not SHA256.fullmatch(
+            oversize_digest or ""
+        ):
+            errors.append("file_transfer: oversize file digest required")
+        if type(oversize_size) is not int or oversize_size <= 0:
+            errors.append("file_transfer: oversize file size required")
+        elif type(budget) is int and oversize_size <= budget:
+            errors.append(
+                "file_transfer: the oversize file must exceed the recipient budget"
+            )
+        covered_file(file_case.get("oversize_send_ns"), "file_transfer oversize send")
+        _check_ledger(
+            file_case.get("oversize_ledger"), errors, "file_transfer oversize ledger"
+        )
+        _check_attempt(
+            file_case.get("oversize_expected_attempt"),
+            file_case.get("oversize_ledger"),
+            errors,
+            "file_transfer oversize",
+        )
+        oversize_ledger = file_case.get("oversize_ledger")
+        if (
+            isinstance(oversize_ledger, dict)
+            and oversize_ledger.get("channel") != target
+        ):
+            errors.append(
+                "file_transfer: oversize ledger identity disagrees with the target"
+            )
+        refusal = file_case.get("oversize_refusal")
+        if not isinstance(refusal, dict):
+            errors.append("file_transfer: descriptor-only oversize refusal is required")
+        elif set(refusal) != FILE_REFUSAL_KEYS:
+            errors.append("file_transfer oversize_refusal: unexpected fields")
+        else:
+            if refusal.get("event_kind") != "message.file":
+                errors.append(
+                    "file_transfer: the refusal must record a file descriptor"
+                )
+            if refusal.get("channel") != recipient_target:
+                errors.append("file_transfer: refusal on another channel")
+            if refusal.get("provenance") != "live":
+                errors.append("file_transfer: the refusal must be a live admission")
+            if refusal.get("unavailable_reason") != "oversized":
+                errors.append(
+                    "file_transfer: the refusal must name the oversize policy"
+                )
+            declared = refusal.get("declared_size")
+            if type(declared) is not int or declared != oversize_size:
+                errors.append(
+                    "file_transfer: the refusal descriptor must name the sent size"
+                )
+            elif type(budget) is int and declared <= budget:
+                errors.append(
+                    "file_transfer: the refused size does not exceed the budget"
+                )
+            refused_ns = refusal.get("admitted_ns")
+            if type(refused_ns) is not int:
+                errors.append("file_transfer: refusal timestamp required")
+            elif (
+                type(file_case.get("oversize_send_ns")) is int
+                and refused_ns < file_case["oversize_send_ns"]
+            ):
+                errors.append("file_transfer: refusal predates the oversize send")
+            covered_file(refused_ns, "file_transfer refusal")
+
 
 def evaluate(
     record: Any, *, expected_core_commit: str, expected_provider_commit: str
@@ -1012,6 +1299,57 @@ def _native_view(record: Any) -> dict[str, Any] | None:
     }
 
 
+class HarnessAttachmentStore:
+    """Retained outbound bytes and verified content access for one adapter.
+
+    The campaign retains each delivered file before handoff and serves the
+    adapter's outbound load through the core seam contract: the event and
+    content reference must associate, the bytes must verify against their
+    content digest, and a load never substitutes content. Retained bytes
+    live in memory for the campaign's lifetime and never touch disk.
+    """
+
+    def __init__(self, max_attachment_bytes: int) -> None:
+        self.max_attachment_bytes = max_attachment_bytes
+        self._events: dict[str, str] = {}
+        self._blobs: dict[str, bytes] = {}
+
+    def retain(self, event_id: str, data: bytes) -> str:
+        if not data or len(data) > self.max_attachment_bytes:
+            raise ValueError(
+                "Retained bytes must be nonempty and within the adapter budget"
+            )
+        digest = hashlib.sha256(data).hexdigest()
+        reference = f"sha256:{digest}"
+        self._events[event_id] = reference
+        self._blobs[reference] = data
+        return reference
+
+    async def load_for_event(self, event_id: str, content_ref: str) -> Any:
+        from medre.core.ingress.content import (
+            AttachmentContentUnavailableError,
+            StoredAttachmentContent,
+        )
+
+        if self._events.get(event_id) != content_ref:
+            raise AttachmentContentUnavailableError(
+                f"No retained association for {event_id}",
+                reason="association_missing",
+            )
+        data = self._blobs.get(content_ref)
+        if data is None:
+            raise AttachmentContentUnavailableError(
+                f"Retained bytes for {content_ref} are missing",
+                reason="content_missing",
+            )
+        if hashlib.sha256(data).hexdigest() != content_ref.partition(":")[2]:
+            raise AttachmentContentUnavailableError(
+                f"Retained bytes for {content_ref} fail verification",
+                reason="integrity_failed",
+            )
+        return StoredAttachmentContent(content_ref, len(data), data)
+
+
 def _journal_entries(state_dir: Path) -> list[dict[str, Any]]:
     path = Path(state_dir) / "admission.jsonl"
     try:
@@ -1036,7 +1374,13 @@ class DurableHarnessContext:
     and without in-memory doubles on the admission boundary.
     """
 
-    def __init__(self, adapter_id: str, state_dir: Path) -> None:
+    def __init__(
+        self,
+        adapter_id: str,
+        state_dir: Path,
+        *,
+        attachments: Any = None,
+    ) -> None:
         from medre.core.contracts.adapter import AdapterContext
 
         self.state_dir = Path(state_dir)
@@ -1052,6 +1396,7 @@ class DurableHarnessContext:
             admit_inbound=self._admit,
             load_checkpoint=self._load,
             commit_checkpoint=self._commit,
+            attachments=attachments,
         )
 
     def _clock(self) -> datetime:
@@ -1071,6 +1416,21 @@ class DurableHarnessContext:
             "event_kind": event.event_kind,
             "admitted_ns": time.monotonic_ns(),
         }
+        if attachment is not None:
+            data = attachment.data
+            entry["file_sha256"] = hashlib.sha256(data).hexdigest()
+            entry["size_bytes"] = len(data)
+        else:
+            descriptor = (
+                payload.get("attachment") if isinstance(payload, dict) else None
+            )
+            if isinstance(descriptor, dict):
+                reason = descriptor.get("unavailable_reason")
+                if isinstance(reason, str) and reason:
+                    entry["unavailable_reason"] = reason
+                declared = descriptor.get("size_bytes")
+                if type(declared) is int:
+                    entry["declared_size"] = declared
         await asyncio.to_thread(self._append_entry, entry)
 
     def _append_entry(self, entry: dict[str, Any]) -> None:
@@ -1290,6 +1650,7 @@ def _rendered(
     text: str,
     provenance: Any,
     reply_native_ref: str | None = None,
+    attachment_descriptor: dict[str, Any] | None = None,
 ) -> Any:
     from medre.core.rendering.renderer import RenderingResult
 
@@ -1297,6 +1658,8 @@ def _rendered(
     if reply_native_ref is not None:
         payload["reply_native_ref"] = reply_native_ref
         payload["reply_fallback_text"] = f"[reply fallback {event_id}]"
+    if attachment_descriptor is not None:
+        payload["attachment"] = attachment_descriptor
     return RenderingResult(
         event_id=event_id,
         target_adapter=adapter_id,
@@ -1428,12 +1791,18 @@ async def run_campaign(
     expected_core_commit: str,
     expected_provider_commit: str,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Run the four two-profile cases once and return the content-free record.
+    """Run the five two-profile cases once and return the content-free record.
 
     Returns the record and hard harness failures (empty on success). All
     monotonic timestamps share the one host clock domain.
     """
+    from medre.core.events.attachments import AttachmentDescriptor
     from medre.core.events.delivery import DeliveryAttemptProvenance
+    from medre.core.ingress.content import (
+        AttachmentPolicyState,
+        AttachmentRuntimeSeam,
+        AttachmentTransferPermits,
+    )
 
     from medre.adapters.simplexchat.adapter import SimplexChatAdapter
     from medre.adapters.simplexchat.config import SimplexChatConfig
@@ -1485,6 +1854,24 @@ async def run_campaign(
     recipient_tag = f"recipient-{secrets.token_hex(3)}"
     profiles = root / "profiles"
     state_root = root / "state"
+    sender_store = HarnessAttachmentStore(SENDER_ATTACHMENT_BUDGET_BYTES)
+    recipient_store = HarnessAttachmentStore(RECIPIENT_ATTACHMENT_BUDGET_BYTES)
+
+    def attachment_seam(store: HarnessAttachmentStore, budget: int) -> Any:
+        return AttachmentRuntimeSeam(
+            policy=AttachmentPolicyState(
+                enabled=True,
+                max_attachment_bytes=budget,
+                transfer_timeout_seconds=ATTACHMENT_TRANSFER_TIMEOUT_SECONDS,
+            ),
+            permits=AttachmentTransferPermits(
+                max_concurrent=2, acquire_timeout_seconds=10.0
+            ),
+            content=store,
+        )
+
+    sender_seam = attachment_seam(sender_store, SENDER_ATTACHMENT_BUDGET_BYTES)
+    recipient_seam = attachment_seam(recipient_store, RECIPIENT_ATTACHMENT_BUDGET_BYTES)
     key_sender = secrets.token_hex(24)
     key_recipient = secrets.token_hex(24)
 
@@ -1603,7 +1990,9 @@ async def run_campaign(
 
         sender_adapter = SimplexChatAdapter(sender_config())
         await sender_adapter.start(
-            DurableHarnessContext("qualifytwo", state_root / "sender").context
+            DurableHarnessContext(
+                "qualifytwo", state_root / "sender", attachments=sender_seam
+            ).context
         )
         sender["pid"] = sender_adapter.session.process.pid
         sender["ready_ns"] = time.monotonic_ns()
@@ -1684,7 +2073,9 @@ async def run_campaign(
         sender["redrive_started_ns"] = time.monotonic_ns()
         redrive_adapter = SimplexChatAdapter(sender_config())
         await redrive_adapter.start(
-            DurableHarnessContext("qualifytwo", state_root / "sender").context
+            DurableHarnessContext(
+                "qualifytwo", state_root / "sender", attachments=sender_seam
+            ).context
         )
         sender["redrive_pid"] = redrive_adapter.session.process.pid
         sender["redrive_ready_ns"] = time.monotonic_ns()
@@ -1740,6 +2131,143 @@ async def run_campaign(
 
         await recipient_session.stop()
         recipient_lifecycle["stopped_ns"] = time.monotonic_ns()
+
+        # File-transfer phase: the recipient's own worker process takes the
+        # profile over with the attachment seam armed, and the sender's
+        # redrive worker delivers one within-budget file through the
+        # production transfer path plus one over-budget file the recipient
+        # must refuse descriptor-only. Byte identity compares the staged
+        # bytes with the recipient's durable admission; the received item's
+        # native protocol must stay "smp".
+        file_lifecycle: dict[str, Any] = {
+            "pid": None,
+            "ready_ns": None,
+            "stopped_ns": None,
+        }
+        file_attempt = DeliveryAttemptProvenance(
+            f"event-{run_id}-f",
+            "plan",
+            "qualifytwo",
+            target_channel,
+            f"outbox-{run_id}-f",
+            1,
+            "live",
+        )
+        oversize_attempt = DeliveryAttemptProvenance(
+            f"event-{run_id}-o",
+            "plan",
+            "qualifytwo",
+            target_channel,
+            f"outbox-{run_id}-o",
+            1,
+            "live",
+        )
+        file_bytes = secrets.token_bytes(FILE_TRANSFER_BYTES)
+        oversize_bytes = secrets.token_bytes(FILE_OVERSIZE_BYTES)
+        file_digest = hashlib.sha256(file_bytes).hexdigest()
+        file_ref = sender_store.retain(file_attempt.event_id, file_bytes)
+        oversize_ref = sender_store.retain(oversize_attempt.event_id, oversize_bytes)
+        file_descriptor = AttachmentDescriptor(
+            kind="file",
+            filename=f"camp-{run_id}-file.bin",
+            mime_type="application/octet-stream",
+        ).with_retained_content(file_ref, len(file_bytes))
+        oversize_descriptor = AttachmentDescriptor(
+            kind="file",
+            filename=f"camp-{run_id}-oversize.bin",
+            mime_type="application/octet-stream",
+        ).with_retained_content(oversize_ref, len(oversize_bytes))
+        recipient_adapter: Any = None
+        receipt_entry: dict[str, Any] | None = None
+        refusal_entry: dict[str, Any] | None = None
+        file_protocol = ""
+        file_send_ns: int | None = None
+        oversize_send_ns: int | None = None
+        try:
+            recipient_adapter = SimplexChatAdapter(recipient_config)
+            await recipient_adapter.start(
+                DurableHarnessContext(
+                    "qualifytwo",
+                    state_root / "recipient",
+                    attachments=recipient_seam,
+                ).context
+            )
+            file_lifecycle["pid"] = recipient_adapter.session.process.pid
+            file_lifecycle["ready_ns"] = time.monotonic_ns()
+            file_send_ns = time.monotonic_ns()
+            await redrive_adapter.deliver(
+                _rendered(
+                    file_attempt.event_id,
+                    "qualifytwo",
+                    target_channel,
+                    target_sender,
+                    f"nonce=t2p-{run_id} file caption",
+                    file_attempt,
+                    attachment_descriptor=file_descriptor.to_payload(),
+                )
+            )
+            await _wait_until(
+                lambda: _file_receipt_entry(
+                    _journal_entries(state_root / "recipient"), file_digest
+                )
+                is not None,
+                timeout_s=ATTACHMENT_TRANSFER_TIMEOUT_SECONDS,
+            )
+            receipt_entry = _file_receipt_entry(
+                _journal_entries(state_root / "recipient"), file_digest
+            )
+            history = await recipient_adapter.session.call(
+                "history", chat_type="group", chat_id=target_recipient, before=None
+            )
+            file_protocol = next(
+                (
+                    ((row.get("chatItem") or {}).get("file") or {}).get("fileProtocol")
+                    or ""
+                    for row in _history_items(history)
+                    if ((row.get("chatItem") or {}).get("file") or {}).get("fileName")
+                    == f"camp-{run_id}-file.bin"
+                ),
+                "",
+            )
+            oversize_send_ns = time.monotonic_ns()
+            await redrive_adapter.deliver(
+                _rendered(
+                    oversize_attempt.event_id,
+                    "qualifytwo",
+                    target_channel,
+                    target_sender,
+                    f"nonce=t2p-{run_id} oversize caption",
+                    oversize_attempt,
+                    attachment_descriptor=oversize_descriptor.to_payload(),
+                )
+            )
+            await _wait_until(
+                lambda: _file_refusal_entry(
+                    _journal_entries(state_root / "recipient"), len(oversize_bytes)
+                )
+                is not None,
+                timeout_s=ATTACHMENT_TRANSFER_TIMEOUT_SECONDS,
+            )
+            refusal_entry = _file_refusal_entry(
+                _journal_entries(state_root / "recipient"), len(oversize_bytes)
+            )
+        finally:
+            if recipient_adapter is not None:
+                try:
+                    await recipient_adapter.stop()
+                except Exception:
+                    pass
+            if file_lifecycle["stopped_ns"] is None:
+                file_lifecycle["stopped_ns"] = time.monotonic_ns()
+        file_ledger = _ledger_row(
+            state_root / "sender", file_attempt.outbox_id, file_attempt.attempt_number
+        )
+        oversize_ledger = _ledger_row(
+            state_root / "sender",
+            oversize_attempt.outbox_id,
+            oversize_attempt.attempt_number,
+        )
+
         await redrive_adapter.stop()
         redrive_adapter = None
         sender["stopped_ns"] = time.monotonic_ns()
@@ -1767,6 +2295,7 @@ async def run_campaign(
             "recipient_profile_tag": recipient_tag,
             "sender_worker": sender,
             "recipient_worker": recipient_lifecycle,
+            "file_worker": file_lifecycle,
             "target_channel": target_channel,
             "recipient_target_channel": recipient_target_channel,
             "sibling_channels": sibling_channels,
@@ -1846,6 +2375,41 @@ async def run_campaign(
                     "sent_text_sha256": transient_digest,
                     "recipient_send_ns": recipient_send_ns,
                     "journal_entry": journal_entry,
+                },
+                "file_transfer": {
+                    "passed": bool(
+                        receipt_entry is not None
+                        and refusal_entry is not None
+                        and file_protocol == "smp"
+                        and file_ledger.get("accepted") is True
+                        and oversize_ledger.get("accepted") is True
+                    ),
+                    "send_ns": file_send_ns,
+                    "sent_file_sha256": file_digest,
+                    "sent_file_size": len(file_bytes),
+                    "ledger": file_ledger,
+                    "expected_attempt": {
+                        "event_id": file_attempt.event_id,
+                        "outbox_id": file_attempt.outbox_id,
+                        "attempt_number": file_attempt.attempt_number,
+                    },
+                    "received_file_protocol": file_protocol,
+                    "received_entry": receipt_entry,
+                    "oversize_send_ns": oversize_send_ns,
+                    "oversize_sent_file_sha256": hashlib.sha256(
+                        oversize_bytes
+                    ).hexdigest(),
+                    "oversize_sent_file_size": len(oversize_bytes),
+                    "oversize_ledger": oversize_ledger,
+                    "oversize_expected_attempt": {
+                        "event_id": oversize_attempt.event_id,
+                        "outbox_id": oversize_attempt.outbox_id,
+                        "attempt_number": oversize_attempt.attempt_number,
+                    },
+                    "oversize_refusal": refusal_entry,
+                    "max_recipient_attachment_bytes": (
+                        RECIPIENT_ATTACHMENT_BUDGET_BYTES
+                    ),
                 },
             },
         }

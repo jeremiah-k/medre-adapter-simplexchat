@@ -24,6 +24,14 @@ delivery and ingress paths.
    is down, the recipient sends a group message; after restart the
    production ingress admits it durably through the journaling context,
    whether by recovered history pagination or by live native events.
+5. **File transfer with byte identity**: the sender's production delivery
+   path stages a retained file and hands it to the native send; the
+   recipient's own worker process takes the profile over with the
+   attachment seam armed, accepts and completes the transfer through the
+   production ingress, and its durable admission records the staged bytes'
+   digest and length — the admitted bytes are the sent bytes. A second,
+   over-budget file is refused descriptor-only under the recipient's
+   attachment budget.
 
 ## Required refusals
 
@@ -31,7 +39,10 @@ A positive verdict is impossible when the recipient was not observing, when
 a sibling destination received the message, when the ledger identity
 disagrees with the recorded send, when an observation attributes a peer
 outside the provisioning-time roster, when one native item is observed
-twice, or when the record binds another core, provider or SDK revision.
+twice, when the admitted attachment bytes differ from the staged bytes,
+when an over-budget file is not refused descriptor-only, when the recorded
+transfer protocol is not the inline-SMP path, or when the record binds
+another core, provider or SDK revision.
 Revisions are selected explicitly (`--core-commit`, `--provider-commit`);
 the harness refuses to run against a different installed core tree, a
 provider checkout at another revision, or a provider whose production
@@ -106,11 +117,28 @@ docker rm -f -v medre-smp-tier
 
 The test prints a unique private `run-*/verdict.json` location. A second,
 failed campaign cannot silently inherit a previous success at a shared path.
-Do not commit generated verdicts or JUnit artifacts. Version 2 of the verdict
-format requires independently attempted handoff IDs, a confirmed worker exit,
-actual worker-boundary send-request counts, and a fresh post-redrive recipient
-history observation. Version 1 results are retained only as historical records
-and do not satisfy this stronger qualification gate.
+Do not commit generated verdicts or JUnit artifacts. Version 3 of the verdict
+format keeps the version 2 requirements — independently attempted handoff IDs,
+a confirmed worker exit, actual worker-boundary send-request counts, and a
+fresh post-redrive recipient history observation — and adds the file-transfer
+case with its own recipient-side worker lifecycle. Version 2 records remain
+valid evidence for the four text cases and are accepted unchanged; version 1
+results are refused outright. There is no mechanical version 2 to version 3
+upgrade: the file case requires live transfer evidence from a campaign run at
+the current version, so upgrading means re-running the campaign with the
+current `--template`. The recorded version 2 verdict stays valid for the text
+tier it qualified.
+
+The file-transfer case arms each adapter context with a real attachment
+seam: enabled policy, bounded transfer permits, and verified content
+access. The sender stages under a larger operator budget than the
+recipient enforces, and the oversize refusal is measured against the
+recipient's budget — the same policy knob an operator would set, exercised
+from both sides. The profiles provision only the local SMP server
+(`smpServers`, never `xftpServers`), so file bytes move inline through that
+server and the received item's native `fileProtocol` must read `smp`; a
+transfer shaped for XFTP cannot qualify because no XFTP server exists to
+carry it.
 
 The tier fails rather than skips when started without a complete campaign
 environment. Raw traces, links, server addresses and profile databases stay
@@ -123,9 +151,10 @@ is content-free.
 self-contradictory or foreign-revision records in the default test tier;
 the offline gate cannot authenticate observations, only reject records that
 disagree with themselves or with the selected revisions. Filling the
-template with `true` is not qualification. This gate is separate from the
-older native-quote peer evidence gate; each evidence format keeps its own
-record shape and validation.
+template with `true` is not qualification. The gate accepts version 2 and
+version 3 records against their own field sets and refuses every other
+version. This gate is separate from the older native-quote peer evidence
+gate; each evidence format keeps its own record shape and validation.
 
 ## Boundaries
 

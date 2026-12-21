@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -185,3 +187,197 @@ def test_fresh_retained_history_requires_exact_item_and_quote(monkeypatch):
         assert not gate._fresh_reply_retained(
             [mutated], channel="group:6", reply=reply, parent=parent
         )
+
+
+def _attachment_seam(store):
+    from medre.core.ingress.content import (
+        AttachmentPolicyState,
+        AttachmentRuntimeSeam,
+        AttachmentTransferPermits,
+    )
+
+    return AttachmentRuntimeSeam(
+        policy=AttachmentPolicyState(
+            enabled=True,
+            max_attachment_bytes=1024,
+            transfer_timeout_seconds=5.0,
+        ),
+        permits=AttachmentTransferPermits(
+            max_concurrent=1, acquire_timeout_seconds=1.0
+        ),
+        content=store,
+    )
+
+
+def test_harness_context_carries_the_attachment_seam(tmp_path):
+    seam = _attachment_seam(gate.HarnessAttachmentStore(1024))
+    context = gate.DurableHarnessContext("qualifytwo", tmp_path, attachments=seam)
+    assert context.context.attachments is seam
+    assert context.context.attachments.policy.enabled is True
+    assert context.context.attachments.policy.max_attachment_bytes == 1024
+    bare = gate.DurableHarnessContext("qualifytwo", tmp_path)
+    assert bare.context.attachments is None
+
+
+def test_harness_content_store_round_trips_verified_bytes(tmp_path):
+    from medre.core.ingress.content import AttachmentContentUnavailableError
+
+    store = gate.HarnessAttachmentStore(64)
+    data = b"attachment-payload-bytes"
+    reference = store.retain("event-1", data)
+    assert reference == f"sha256:{hashlib.sha256(data).hexdigest()}"
+    stored = asyncio.run(store.load_for_event("event-1", reference))
+    assert stored.data == data
+    assert stored.size_bytes == len(data)
+    with pytest.raises(AttachmentContentUnavailableError) as missing_association:
+        asyncio.run(store.load_for_event("event-2", reference))
+    assert missing_association.value.reason == "association_missing"
+    with pytest.raises(AttachmentContentUnavailableError) as wrong_reference:
+        asyncio.run(store.load_for_event("event-1", f"sha256:{'0' * 64}"))
+    assert wrong_reference.value.reason == "association_missing"
+    store._blobs[reference] = b"tampered"
+    with pytest.raises(AttachmentContentUnavailableError) as corrupt:
+        asyncio.run(store.load_for_event("event-1", reference))
+    assert corrupt.value.reason == "integrity_failed"
+    with pytest.raises(ValueError, match="budget"):
+        store.retain("event-3", b"x" * 65)
+    with pytest.raises(ValueError, match="budget"):
+        store.retain("event-4", b"")
+
+
+def test_harness_journal_records_file_bytes_and_descriptor_only(tmp_path):
+    from medre.core.ingress.types import InboundAttachmentContent
+
+    context = gate.DurableHarnessContext("qualifytwo", tmp_path)
+    file_event = SimpleNamespace(
+        event_id="event-f",
+        payload={
+            "body": "caption",
+            "attachment": {"kind": "file", "filename": "f.bin", "size_bytes": 3},
+        },
+        event_kind="message.file",
+        source_channel_id="group:5",
+    )
+    asyncio.run(
+        context._admit(
+            file_event,
+            "live",
+            attachment=InboundAttachmentContent(data=b"abc", declared_size=3),
+        )
+    )
+    refused_event = SimpleNamespace(
+        event_id="event-o",
+        payload={
+            "body": "caption",
+            "attachment": {
+                "kind": "file",
+                "filename": "big.bin",
+                "size_bytes": 9,
+                "unavailable_reason": "oversized",
+            },
+        },
+        event_kind="message.file",
+        source_channel_id="group:5",
+    )
+    asyncio.run(context._admit(refused_event, "live", attachment=None))
+    text_event = SimpleNamespace(
+        event_id="event-t",
+        payload={"body": "plain text"},
+        event_kind="message.created",
+        source_channel_id="group:5",
+    )
+    asyncio.run(context._admit(text_event, "live", attachment=None))
+    entries = gate._journal_entries(tmp_path)
+    assert [entry["event_id"] for entry in entries] == [
+        "event-f",
+        "event-o",
+        "event-t",
+    ]
+    received, refusal, text = entries
+    assert received["file_sha256"] == hashlib.sha256(b"abc").hexdigest()
+    assert received["size_bytes"] == 3
+    assert received["event_kind"] == "message.file"
+    assert "unavailable_reason" not in received
+    assert refusal["unavailable_reason"] == "oversized"
+    assert refusal["declared_size"] == 9
+    assert "file_sha256" not in refusal
+    assert set(text) == {
+        "event_id",
+        "text_sha256",
+        "provenance",
+        "channel",
+        "event_kind",
+        "admitted_ns",
+    }
+
+
+def test_receipt_and_refusal_reduction_is_exact_keyed():
+    digest = "a" * 64
+    full_receipt = {
+        "event_id": "event-rf",
+        "text_sha256": digest,
+        "provenance": "live",
+        "channel": "group:6",
+        "event_kind": "message.file",
+        "admitted_ns": 2600,
+        "file_sha256": digest,
+        "size_bytes": 65536,
+    }
+    receipt = gate._file_receipt_entry([full_receipt], digest)
+    assert set(receipt) == gate.FILE_RECEIPT_KEYS
+    assert receipt["file_sha256"] == digest
+    assert gate._file_receipt_entry([full_receipt], "b" * 64) is None
+    full_refusal = {
+        "event_id": "event-ro",
+        "text_sha256": "",
+        "provenance": "live",
+        "channel": "group:6",
+        "event_kind": "message.file",
+        "admitted_ns": 2800,
+        "unavailable_reason": "oversized",
+        "declared_size": 1048576 + 131072,
+    }
+    refusal = gate._file_refusal_entry([full_refusal], 1048576 + 131072)
+    assert set(refusal) == gate.FILE_REFUSAL_KEYS
+    assert refusal["unavailable_reason"] == "oversized"
+    assert gate._file_refusal_entry([full_refusal], 1) is None
+    with_bytes = {**full_refusal, "file_sha256": "c" * 64}
+    assert gate._file_refusal_entry([with_bytes], 1048576 + 131072) is None
+    wrong_reason = {**full_refusal, "unavailable_reason": "policy_disabled"}
+    assert gate._file_refusal_entry([wrong_reason], 1048576 + 131072) is None
+
+
+def test_media_rendering_carries_a_retained_descriptor():
+    descriptor = {
+        "kind": "file",
+        "filename": "camp-abc-file.bin",
+        "mime_type": "application/octet-stream",
+        "size_bytes": 65536,
+        "content_ref": "sha256:" + "d" * 64,
+    }
+
+    def provenance(event_id):
+        return SimpleNamespace(
+            event_id=event_id,
+            target_adapter="qualifytwo",
+            target_channel="group:5",
+            delivery_plan_id=None,
+            outbox_id=None,
+            attempt_number=1,
+            plan_id=None,
+        )
+
+    rendering = gate._rendered(
+        "event-f",
+        "qualifytwo",
+        "group:5",
+        9,
+        "caption",
+        provenance("event-f"),
+        attachment_descriptor=descriptor,
+    )
+    assert rendering.payload["attachment"] == descriptor
+    plain = gate._rendered(
+        "event-t", "qualifytwo", "group:5", 9, "text", provenance("event-t")
+    )
+    assert "attachment" not in plain.payload

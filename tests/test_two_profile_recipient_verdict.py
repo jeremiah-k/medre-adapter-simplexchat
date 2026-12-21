@@ -21,6 +21,11 @@ DIGEST_A = "1" * 64
 DIGEST_B = "2" * 64
 DIGEST_C = "3" * 64
 DIGEST_D = "4" * 64
+DIGEST_E = "5" * 64
+DIGEST_F = "6" * 64
+FILE_BUDGET = 1024 * 1024
+FILE_SIZE = 64 * 1024
+OVERSIZE_SIZE = FILE_BUDGET + 128 * 1024
 
 
 def observation(**updates):
@@ -79,9 +84,10 @@ def qualified_record():
         "redrive_pid": 200,
         "redrive_ready_ns": 1800,
         "redrive_started_ns": 1750,
-        "stopped_ns": 2400,
+        "stopped_ns": 3000,
     }
     record["recipient_worker"] = {"pid": 300, "ready_ns": 1050, "stopped_ns": 2300}
+    record["file_worker"] = {"pid": 400, "ready_ns": 2450, "stopped_ns": 2900}
     cases = record["cases"]
     cases["group_send_observed"] = {
         "passed": True,
@@ -152,6 +158,57 @@ def qualified_record():
             "event_kind": "message.created",
             "admitted_ns": 1850,
         },
+    }
+    cases["file_transfer"] = {
+        "passed": True,
+        "send_ns": 2500,
+        "sent_file_sha256": DIGEST_E,
+        "sent_file_size": FILE_SIZE,
+        "ledger": ledger(
+            event_id="event-f",
+            outbox_id="outbox-f",
+            native_ref="lease:user:1:group:5:item:45",
+            native_item_id=45,
+        ),
+        "expected_attempt": {
+            "event_id": "event-f",
+            "outbox_id": "outbox-f",
+            "attempt_number": 1,
+        },
+        "received_file_protocol": "smp",
+        "received_entry": {
+            "event_id": "event-rf",
+            "event_kind": "message.file",
+            "channel": "group:6",
+            "provenance": "live",
+            "file_sha256": DIGEST_E,
+            "size_bytes": FILE_SIZE,
+            "admitted_ns": 2600,
+        },
+        "oversize_send_ns": 2700,
+        "oversize_sent_file_sha256": DIGEST_F,
+        "oversize_sent_file_size": OVERSIZE_SIZE,
+        "oversize_ledger": ledger(
+            event_id="event-o",
+            outbox_id="outbox-o",
+            native_ref="lease:user:1:group:5:item:46",
+            native_item_id=46,
+        ),
+        "oversize_expected_attempt": {
+            "event_id": "event-o",
+            "outbox_id": "outbox-o",
+            "attempt_number": 1,
+        },
+        "oversize_refusal": {
+            "event_id": "event-ro",
+            "event_kind": "message.file",
+            "channel": "group:6",
+            "provenance": "live",
+            "declared_size": OVERSIZE_SIZE,
+            "unavailable_reason": "oversized",
+            "admitted_ns": 2800,
+        },
+        "max_recipient_attachment_bytes": FILE_BUDGET,
     }
     return record
 
@@ -583,6 +640,239 @@ def test_old_version_cannot_claim_v2_qualification():
     record = qualified_record()
     record["version"] = 1
     assert any("Unsupported evidence version" in reason for reason in validate(record))
+
+
+def v2_record():
+    record = qualified_record()
+    del record["file_worker"]
+    del record["cases"]["file_transfer"]
+    record["version"] = 2
+    return record
+
+
+def test_v2_record_remains_valid_four_case_evidence():
+    assert validate(v2_record()) == ()
+
+
+def test_v2_record_cannot_carry_the_file_case():
+    record = qualified_record()
+    del record["file_worker"]
+    record["version"] = 2
+    assert any("All four required" in reason for reason in validate(record))
+
+
+def test_unsupported_future_version_is_refused():
+    record = qualified_record()
+    record["version"] = 4
+    assert any("Unsupported evidence version" in reason for reason in validate(record))
+
+
+def test_v3_record_requires_the_file_case():
+    record = qualified_record()
+    del record["cases"]["file_transfer"]
+    assert any("All five required" in reason for reason in validate(record))
+
+
+def test_v2_record_requires_the_four_text_cases():
+    record = v2_record()
+    del record["cases"]["transient_worker_admission"]
+    assert any("All four required" in reason for reason in validate(record))
+
+
+def test_file_transfer_case_fields_are_pinned():
+    record = qualified_record()
+    cases = record["cases"]
+    cases["file_transfer"]["received_protocol_note"] = "extra"
+    assert any(
+        "file_transfer: unexpected case fields" in reason for reason in validate(record)
+    )
+    record = qualified_record()
+    del record["cases"]["file_transfer"]["received_entry"]
+    assert any(
+        "file_transfer: unexpected case fields" in reason for reason in validate(record)
+    )
+
+
+def test_file_byte_identity_is_required():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["received_entry"]["file_sha256"] = DIGEST_A
+    assert any(
+        "admitted bytes differ from the staged bytes" in reason
+        for reason in validate(record)
+    )
+
+
+def test_file_admitted_size_must_match_the_staged_size():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["received_entry"]["size_bytes"] = FILE_SIZE - 1
+    assert any(
+        "admitted size differs from the staged size" in reason
+        for reason in validate(record)
+    )
+
+
+def test_file_admission_must_be_live_bytes():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["received_entry"]["provenance"] = "history"
+    assert any(
+        "recovered history never carries file bytes" in reason
+        for reason in validate(record)
+    )
+
+
+def test_file_admission_on_another_channel_is_refused():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["received_entry"]["channel"] = "group:8"
+    assert any(
+        "file_transfer: admission on another channel" in reason
+        for reason in validate(record)
+    )
+
+
+def test_file_admission_must_be_a_file_event():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["received_entry"]["event_kind"] = "message.created"
+    assert any("must admit as a file event" in reason for reason in validate(record))
+
+
+def test_file_admission_predating_send_is_refused():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["received_entry"]["admitted_ns"] = 2455
+    assert any("admission predates the send" in reason for reason in validate(record))
+
+
+def test_file_transfer_requires_the_smp_path():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["received_file_protocol"] = "xftp"
+    assert any(
+        "only the inline-SMP transfer path" in reason for reason in validate(record)
+    )
+
+
+def test_file_transfer_requires_the_file_worker():
+    record = qualified_record()
+    del record["file_worker"]
+    assert any("exactly the supported fields" in reason for reason in validate(record))
+
+
+def test_file_worker_must_be_independent():
+    record = qualified_record()
+    record["file_worker"]["pid"] = record["recipient_worker"]["pid"]
+    assert any(
+        "file worker must be an independent process" in reason
+        for reason in validate(record)
+    )
+    record["file_worker"]["pid"] = record["sender_worker"]["redrive_pid"]
+    assert any(
+        "file worker must be an independent process" in reason
+        for reason in validate(record)
+    )
+
+
+def test_file_worker_must_follow_the_observer_window():
+    record = qualified_record()
+    record["file_worker"]["ready_ns"] = 2200
+    assert any(
+        "must follow the observer window" in reason for reason in validate(record)
+    )
+
+
+def test_file_stamps_must_sit_inside_the_file_worker_window():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["send_ns"] = 2440
+    assert any(
+        "before the file worker was ready" in reason for reason in validate(record)
+    )
+    record = qualified_record()
+    record["cases"]["file_transfer"]["oversize_refusal"]["admitted_ns"] = 2950
+    assert any("after the file worker stopped" in reason for reason in validate(record))
+
+
+def test_within_budget_file_must_fit_the_budget():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["sent_file_size"] = FILE_BUDGET * 2
+    record["cases"]["file_transfer"]["received_entry"]["size_bytes"] = FILE_BUDGET * 2
+    assert any(
+        "must stay within the recipient budget" in reason for reason in validate(record)
+    )
+
+
+def test_oversize_file_must_exceed_the_budget():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["oversize_sent_file_size"] = FILE_SIZE
+    record["cases"]["file_transfer"]["oversize_refusal"]["declared_size"] = FILE_SIZE
+    assert any(
+        "must exceed the recipient budget" in reason for reason in validate(record)
+    )
+
+
+def test_oversize_refusal_must_name_the_policy():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["oversize_refusal"][
+        "unavailable_reason"
+    ] = "not_retained"
+    assert any("must name the oversize policy" in reason for reason in validate(record))
+
+
+def test_refusal_descriptor_must_name_the_sent_size():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["oversize_refusal"]["declared_size"] = (
+        OVERSIZE_SIZE - 1
+    )
+    assert any("must name the sent size" in reason for reason in validate(record))
+
+
+def test_refusal_must_not_admit_bytes():
+    record = qualified_record()
+    refusal = record["cases"]["file_transfer"]["oversize_refusal"]
+    refusal["file_sha256"] = DIGEST_F
+    assert any(
+        "oversize_refusal: unexpected fields" in reason for reason in validate(record)
+    )
+
+
+def test_receipt_must_not_carry_a_reason():
+    record = qualified_record()
+    receipt = record["cases"]["file_transfer"]["received_entry"]
+    receipt["unavailable_reason"] = "oversized"
+    assert any(
+        "received_entry: unexpected fields" in reason for reason in validate(record)
+    )
+
+
+def test_receipt_and_refusal_stamps_require_the_file_window():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["received_entry"]["admitted_ns"] = None
+    assert any(
+        "a monotonic timestamp is required" in reason for reason in validate(record)
+    )
+
+
+def test_recipient_budget_is_required():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["max_recipient_attachment_bytes"] = None
+    assert any(
+        "recipient attachment budget is required" in reason
+        for reason in validate(record)
+    )
+
+
+def test_oversize_ledger_identity_is_pinned_to_the_target():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["oversize_ledger"]["channel"] = "group:7"
+    assert any(
+        "oversize ledger identity disagrees with the target" in reason
+        for reason in validate(record)
+    )
+
+
+def test_file_send_predating_sender_readiness_is_refused():
+    record = qualified_record()
+    record["cases"]["file_transfer"]["send_ns"] = 1750
+    assert any(
+        "file_transfer: send predates sender readiness" in reason
+        for reason in validate(record)
+    )
 
 
 def test_send_cannot_precede_sender_readiness():
