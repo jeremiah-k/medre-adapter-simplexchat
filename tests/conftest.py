@@ -383,6 +383,14 @@ class NativeSession:
         self.failed = False
         self.process = SimpleNamespace(returncode=None)
         self.late_awaits: set[str] = set()
+        # A contained read that stays pending past its caller: a fake
+        # worker task writes the spill behind a release barrier, like the
+        # real worker finishing its read after the RPC future died.
+        self.stall_read = False
+        self.stall_read_started = asyncio.Event()
+        self.stall_read_release = asyncio.Event()
+        self.stall_spill_written = asyncio.Event()
+        self.stall_spill_writes: list[str] = []
         # Set when a non-contained call is refused while a late reply stays
         # possible, like the real session's pre-wire refusal.
         self.late_poll_refused = asyncio.Event()
@@ -520,6 +528,22 @@ class NativeSession:
             self.read_calls.append(args)
             if self.fail_read:
                 raise SessionError("native read failed")
+            if self.stall_read:
+                spill = args["spill"]
+                command = uuid4().hex
+                self.late_awaits.add(command)
+                self.stall_read_started.set()
+
+                async def stalled_worker() -> None:
+                    await self.stall_read_release.wait()
+                    await asyncio.to_thread(Path(spill).write_bytes, b"late-spill")
+                    self.stall_spill_writes.append(spill)
+                    self.late_awaits.discard(command)
+                    self.stall_spill_written.set()
+
+                asyncio.create_task(stalled_worker())
+                await asyncio.Event().wait()
+                return {"outcome": "failed"}
             if self.fail_read_with_late_spill:
                 # The real session keeps the retired id in ``late_awaits``
                 # until the reply lands; the worker writes its spill before

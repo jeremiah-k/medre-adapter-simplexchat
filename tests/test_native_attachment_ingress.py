@@ -522,6 +522,40 @@ async def test_spill_reclaim_reports_the_paths_it_could_not_remove(
     assert await asyncio.to_thread(stubborn.exists)
 
 
+async def test_cancelled_read_reclaims_a_late_spill_at_stop(tmp_path):
+    """A cancelled contained read's late spill is reclaimed at stop.
+
+    Cancelling the drain leaves the worker's contained read running: the
+    cancellation joins the spill path to the reclaim set even though the
+    worker has not written it yet. The stop path is the last owner of the
+    tracking set — once the session stopped, the worker is reaped and
+    every late write has landed, so one final reclaim pass removes the
+    spill the drain never got to.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    session.stall_read = True
+    await started(adapter, ctx)
+    try:
+        at_rest = tmp_path / "state" / "attachments" / "rcv" / "37-7"
+        at_rest.parent.mkdir(parents=True, exist_ok=True)
+        at_rest.write_bytes(PAYLOAD)
+        session.files_by_path[str(at_rest)] = PAYLOAD
+        session.incoming_event(file_complete_event(37, path=str(at_rest)))
+        await asyncio.wait_for(session.stall_read_started.wait(), 1)
+        adapter.task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.gather(adapter.task)
+        assert adapter._spill_reclaims
+        session.stall_read_release.set()
+        await asyncio.wait_for(session.stall_spill_written.wait(), 1)
+        (spill,) = session.stall_spill_writes
+        assert await asyncio.to_thread(Path(spill).exists)
+        await stopped(adapter)
+        assert not await asyncio.to_thread(Path(spill).exists)
+    finally:
+        await stopped(adapter)
+
+
 async def test_hidden_member_invitation_never_requests_the_transfer(tmp_path):
     """A member this profile does not render can never admit the completed
     transfer: the invitation must not create receive scratch its completion

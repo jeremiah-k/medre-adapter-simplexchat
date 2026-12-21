@@ -1650,6 +1650,13 @@ class SimplexChatAdapter(AdapterContract):
             return self._defer_or_exhaust(
                 event, holder, provenance, "attachment transfer timed out", discard
             )
+        except asyncio.CancelledError:
+            # Shutdown cancellation unwinds the waiter while the worker's
+            # contained read keeps running: its late write lands after
+            # this caller is gone, so the path joins the reclaim set for
+            # the stop pass, then the cancellation propagates.
+            self._spill_reclaims.add(str(spill))
+            raise
         except (SessionError, ValueError, OSError) as exc:
             self._spill_reclaims.add(str(spill))
             return self._defer_or_exhaust(
@@ -2499,6 +2506,10 @@ class SimplexChatAdapter(AdapterContract):
                 self._set_state("failed")
                 raise
             self.session = None
+            # The worker is reaped: every late contained read has landed
+            # and its spill write is on disk, so one final pass removes
+            # the spills the drain never got to.
+            self._spill_reclaims = await asyncio.to_thread(self._unlink_spills)
         if self.inbox is not None:
             self.inbox.close()
             self.inbox = None
