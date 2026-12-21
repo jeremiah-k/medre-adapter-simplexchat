@@ -375,6 +375,13 @@ class SimplexChatAdapter(AdapterContract):
         # session's late awaits retire, since the worker writes the spill
         # before its late reply arrives.
         self._spill_reclaims: set[str] = set()
+        # Reads whose spill write may still land — the outer transfer
+        # timeout can fire before the contained deadline retires the
+        # command, while the session's late awaits are still empty. The
+        # final narrowing pass waits for these writers to stop, since the
+        # unlink of an absent file proves nothing about a write that may
+        # still land.
+        self._active_spill_reads: set[asyncio.Future[Any]] = set()
         # Reapers holding transfer permits past their waiter's deadline or
         # cancellation until the stalled read actually stops. Only a
         # strong set keeps them alive long enough to release.
@@ -1501,6 +1508,35 @@ class SimplexChatAdapter(AdapterContract):
         reaper.add_done_callback(self._stalled_transfers.discard)
         self._stalled_transfers.add(reaper)
 
+    async def _narrow_spill_reclaims(self, session: SimplexChatSession) -> None:
+        """Run the final unlink pass when no late write can still land.
+
+        The worker writes its spill before replying, so every spill a
+        retired contained read could write has landed once no late await
+        remains and no tracked writer is still running; the pass then
+        narrows the tracking set to the paths whose removal failed. A
+        pass that runs while a writer or a late await remains keeps every
+        tracked path for the next cycle instead.
+        """
+        if (
+            self._spill_reclaims
+            and not session.late_awaits
+            and not self._active_spill_reads
+        ):
+            self._spill_reclaims = await asyncio.to_thread(self._unlink_spills)
+
+    def _track_spill_writer(self, read_task: asyncio.Future[Any], spill: Path) -> None:
+        """Track one spill whose writer may still land a late write.
+
+        The timed-out or failed read stays registered until its task
+        finishes, so the drain's narrowing passes cannot drop the path
+        from tracking while the write that may land behind it is still
+        possible.
+        """
+        self._spill_reclaims.add(str(spill))
+        self._active_spill_reads.add(read_task)
+        read_task.add_done_callback(self._active_spill_reads.discard)
+
     def _unlink_spills(self) -> set[str]:
         """Best-effort reclamation of spills a late worker write may create.
 
@@ -1761,7 +1797,7 @@ class SimplexChatAdapter(AdapterContract):
                 # passes, which alone can retire it.
                 held = False
                 self._reap_after_native_read(read_task, permit_cm)
-                self._spill_reclaims.add(str(spill))
+                self._track_spill_writer(read_task, spill)
                 return self._defer_or_exhaust(
                     event, holder, provenance, "attachment transfer timed out", discard
                 )
@@ -1770,7 +1806,7 @@ class SimplexChatAdapter(AdapterContract):
                 # it the permit exactly as on deadline, then propagate.
                 held = False
                 self._reap_after_native_read(read_task, permit_cm)
-                self._spill_reclaims.add(str(spill))
+                self._track_spill_writer(read_task, spill)
                 raise
             outcome = reply.get("outcome") if isinstance(reply, Mapping) else None
             if outcome == "missing":
@@ -1795,7 +1831,7 @@ class SimplexChatAdapter(AdapterContract):
                 )
             data = await asyncio.to_thread(spill.read_bytes)
         except (SessionError, ValueError, OSError) as exc:
-            self._spill_reclaims.add(str(spill))
+            self._track_spill_writer(read_task, spill)
             return self._defer_or_exhaust(
                 event, holder, provenance, f"attachment read failed: {exc}", discard
             )
@@ -1988,10 +2024,10 @@ class SimplexChatAdapter(AdapterContract):
                 # late read remains, and tracking narrows to its failures
                 # only behind that pass: an unremovable path stays
                 # tracked for the next pass.
-                if not session.late_awaits:
-                    self._spill_reclaims = await asyncio.to_thread(self._unlink_spills)
-                else:
+                if session.late_awaits or self._active_spill_reads:
                     await asyncio.to_thread(self._unlink_spills)
+                else:
+                    await self._narrow_spill_reclaims(session)
             try:
                 # The native queue drains every cycle, deferrals included:
                 # a head edit held for an unverified lookup must not stop
@@ -2010,10 +2046,7 @@ class SimplexChatAdapter(AdapterContract):
                     # could write has landed by now, so the final unlink
                     # pass runs here and the tracking set it feeds narrows
                     # to the paths that failed removal.
-                    if not session.late_awaits and self._spill_reclaims:
-                        self._spill_reclaims = await asyncio.to_thread(
-                            self._unlink_spills
-                        )
+                    await self._narrow_spill_reclaims(session)
                     # Every record carries its own resolution holder, so a
                     # retried record reuses its resolved edit while later
                     # edits resolve as separate revisions.

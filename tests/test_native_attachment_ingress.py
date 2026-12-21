@@ -634,6 +634,34 @@ async def test_cancelled_read_reclaims_a_late_spill_at_stop(tmp_path):
         await stopped(adapter)
 
 
+async def test_tracked_spill_survives_narrowing_while_its_writer_runs(tmp_path):
+    """A spill whose writer has not stopped stays tracked for later passes.
+
+    The outer transfer timeout can fire before the contained deadline
+    retires the read, while the session's late awaits are still empty:
+    a narrowing pass that ran then would unlink the not-yet-written
+    spill and drop the path from tracking, stranding the late plaintext
+    write. Narrowing waits for the writer to stop and, when it does,
+    reclaims the landed write and narrows the tracking to failures.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    spill = tmp_path / "state" / "attachments" / "spill" / "late"
+    read_task: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    adapter._track_spill_writer(read_task, spill)
+    try:
+        await adapter._narrow_spill_reclaims(session)
+        assert adapter._spill_reclaims == {str(spill)}
+        read_task.set_result(None)
+        # The completion callback that unregisters the writer runs on the
+        # next loop turn.
+        await asyncio.sleep(0)
+        await adapter._narrow_spill_reclaims(session)
+        assert adapter._spill_reclaims == set()
+    finally:
+        if not read_task.done():
+            read_task.set_result(None)
+
+
 async def test_inbound_deadline_keeps_the_permit_until_the_read_stops(tmp_path):
     """A stalled contained read past the deadline still counts against the cap.
 
@@ -656,6 +684,10 @@ async def test_inbound_deadline_keeps_the_permit_until_the_read_stops(tmp_path):
         session.incoming_event(file_complete_event(37, path=str(at_rest)))
         await asyncio.wait_for(session.stall_read_started.wait(), 1)
         await wait_until(lambda: adapter.inbound_attachment_deferred == 1)
+        # The timed-out read stays tracked as an active spill writer, so
+        # a narrowing pass cannot drop its spill from tracking while the
+        # late write can still land.
+        assert adapter._active_spill_reads
         # The permit stays held while the stalled read runs: no
         # replacement transfer can start in its place.
         with pytest.raises(AttachmentTransferPermitTimeoutError):
