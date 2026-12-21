@@ -6,6 +6,9 @@ from collections.abc import Mapping
 from typing import Any
 
 from medre.adapters.metadata import project_source_fields
+from medre.core.events.attachments import (
+    attachment_descriptor_from_event_payload,
+)
 from medre.core.events.canonical import CanonicalEvent
 from medre.core.events.text import select_message_body
 from medre.core.rendering.attribution import (
@@ -20,6 +23,18 @@ from medre.core.rendering.relations import (
 from medre.core.rendering.renderer import RenderingContext, RenderingResult
 
 from .config import SimplexChatConfig, plain_text
+
+
+class SimplexAttachmentUnavailableError(RuntimeError):
+    """Fail-close signal: retained attachment content is not deliverable.
+
+    Raised when a ``message.file`` event's canonical descriptor is
+    explicitly unavailable (policy disabled, content never retained,
+    quota-rejected, oversize, …) or absent. The message carries the stable
+    reason code ``attachment_unavailable:<reason>`` so delivery evidence
+    explains capability versus availability. A text substitute is never
+    sent for a file.
+    """
 
 
 class SimplexChatRenderer:
@@ -40,6 +55,10 @@ class SimplexChatRenderer:
             and ctx.delivery_strategy != "skip"
             and (
                 event.event_kind in {"message.created", "message.text"}
+                or (
+                    event.event_kind == "message.file"
+                    and ctx.delivery_strategy == "direct"
+                )
                 or (ctx.delivery_strategy == "fallback_text" and bool(event.relations))
             )
         )
@@ -59,6 +78,23 @@ class SimplexChatRenderer:
             )
         destination = config.destination(ctx.target_channel)
         text = select_message_body(event.payload)
+        descriptor = None
+        if event.event_kind == "message.file":
+            # Fail closed on anything but a retained descriptor: a file is
+            # never substituted with text, and the stable reason code keeps
+            # delivery evidence explicit about why nothing was sent.
+            descriptor = attachment_descriptor_from_event_payload(event.payload)
+            if descriptor is None:
+                raise SimplexAttachmentUnavailableError(
+                    "attachment_unavailable:not_retained"
+                )
+            if not descriptor.retained:
+                raise SimplexAttachmentUnavailableError(
+                    f"attachment_unavailable:{descriptor.unavailable_reason}"
+                )
+            if not text and descriptor.filename:
+                text = descriptor.filename
+        raw_body = text
         fallback = ctx.delivery_strategy == "fallback_text"
         replies = [rel for rel in event.relations if rel.relation_type == "reply"]
         reply_id = None
@@ -111,10 +147,14 @@ class SimplexChatRenderer:
             "chat_type": destination[0],
             "chat_id": destination[1],
         }
+        if descriptor is not None:
+            # The wire template references the retained content only —
+            # never bytes, never a source path.
+            payload["attachment"] = descriptor.to_payload()
         reply_fallback = False
         if replies and not fallback:
             fallback_body = prefix.rendered_prefix + compose_relation_text(
-                event, select_message_body(event.payload)
+                event, raw_body
             )
             if (
                 not plain_text(fallback_body)

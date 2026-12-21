@@ -100,8 +100,13 @@ class HandoffLedger:
         path.chmod(0o600)
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute(
-            "CREATE TABLE IF NOT EXISTS handoffs (outbox TEXT NOT NULL, attempt INTEGER NOT NULL, request TEXT NOT NULL, native_id TEXT, PRIMARY KEY(outbox, attempt))"
+            "CREATE TABLE IF NOT EXISTS handoffs (outbox TEXT NOT NULL, attempt INTEGER NOT NULL, request TEXT NOT NULL, native_id TEXT, staged_path TEXT, PRIMARY KEY(outbox, attempt))"
         )
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(handoffs)")}
+        if "staged_path" not in columns:
+            # Ledgers written before the staged-source lifecycle carried
+            # only the request and its native fact.
+            self.db.execute("ALTER TABLE handoffs ADD COLUMN staged_path TEXT")
 
     def reserve(
         self,
@@ -111,12 +116,16 @@ class HandoffLedger:
         *,
         reply_ref: str | None = None,
         fallback_text: str | None = None,
+        content_ref: str | None = None,
     ) -> tuple[bool, str | None]:
         """Reserve unsent bytes or recover the same attempt's accepted native fact.
 
         Accepted provenance and destination stay immutable across rendering
         upgrades. A reservation without native acceptance never authorizes a
-        second send, even when only the newly rendered text differs.
+        second send, even when only the newly rendered text differs. A media
+        send binds its retained content reference into the same sealed
+        request: retries of one attempt re-stage the same durable bytes,
+        never a re-resolved substitute.
         """
         import msgspec
 
@@ -128,6 +137,8 @@ class HandoffLedger:
         fields = [msgspec.to_builtins(provenance), channel, text]
         if reply_ref is not None:
             fields.extend((reply_ref, fallback_text))
+        if content_ref is not None:
+            fields.append(content_ref)
         request = json.dumps(
             fields,
             sort_keys=True,
@@ -163,18 +174,58 @@ class HandoffLedger:
                     "SimpleX outbox has a prior handoff; inspect the native profile before retrying"
                 )
             self.db.execute(
-                "INSERT INTO handoffs VALUES (?,?,?,NULL)",
+                "INSERT INTO handoffs VALUES (?,?,?,NULL,NULL)",
                 (provenance.outbox_id, provenance.attempt_number, request),
             )
             return True, None
 
-    def release(self, provenance: DeliveryAttemptProvenance) -> None:
-        """Undo only an unsubmitted reservation, never an accepted handoff."""
+    def stage(self, provenance: DeliveryAttemptProvenance, staged_path: str) -> None:
+        """Bind one staged send source to its unaccepted reservation.
+
+        Written before any native command bytes: an uncertain submission
+        leaves the row in the ledger, so the start sweep can later prove
+        native ownership before reclaiming the file the worker may still
+        be reading.
+        """
         with self.db:
+            self.db.execute(
+                "UPDATE handoffs SET staged_path=? "
+                "WHERE outbox=? AND attempt=? AND native_id IS NULL",
+                (staged_path, provenance.outbox_id, provenance.attempt_number),
+            )
+
+    def release(self, provenance: DeliveryAttemptProvenance) -> str | None:
+        """Undo only an unsubmitted reservation, never an accepted handoff.
+
+        Returns the reservation's staged source path, if one was bound: the
+        caller reclaims that file, which no native command ever named.
+        """
+        with self.db:
+            row = self.db.execute(
+                "SELECT staged_path FROM handoffs "
+                "WHERE outbox=? AND attempt=? AND native_id IS NULL",
+                (provenance.outbox_id, provenance.attempt_number),
+            ).fetchone()
             self.db.execute(
                 "DELETE FROM handoffs WHERE outbox=? AND attempt=? "
                 "AND native_id IS NULL",
                 (provenance.outbox_id, provenance.attempt_number),
+            )
+        return row[0] if row else None
+
+    def staged_handoffs(self) -> list[tuple[str, int, str, str | None, str]]:
+        """List every handoff row still carrying a staged source path."""
+        return self.db.execute(
+            "SELECT outbox, attempt, request, native_id, staged_path "
+            "FROM handoffs WHERE staged_path IS NOT NULL"
+        ).fetchall()
+
+    def clear_stage(self, outbox: str, attempt: int) -> None:
+        """Drop one row's staged path after its file left the disk."""
+        with self.db:
+            self.db.execute(
+                "UPDATE handoffs SET staged_path=NULL WHERE outbox=? AND attempt=?",
+                (outbox, attempt),
             )
 
     def accepted(self, provenance: DeliveryAttemptProvenance, native_id: str) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -11,7 +12,6 @@ from typing import Any
 from uuid import uuid4
 
 import msgspec
-
 from medre.core.contracts.adapter import (
     AdapterCapabilities,
     AdapterContext,
@@ -24,6 +24,7 @@ from medre.core.contracts.adapter import (
 )
 from medre.core.events.attachments import (
     ATTACHMENT_PAYLOAD_KEY,
+    attachment_descriptor_from_event_payload,
     declared_descriptor_from_event_payload,
 )
 from medre.core.ingress import (
@@ -31,6 +32,7 @@ from medre.core.ingress import (
     InboundAttachmentContent,
     IngressProvenance,
 )
+from medre.core.ingress.content import AttachmentContentUnavailableError
 from medre.core.rendering.renderer import RenderingResult
 from medre.core.supervision.diagnostic_contract import COMMON_DIAGNOSTIC_KEYS
 
@@ -69,18 +71,38 @@ def validate_payload(
     except ValueError:
         raise AdapterPermanentError("Unconfigured SimpleX conversation") from None
     text = payload.get("text")
+    media = "attachment" in payload
+    allowed = {
+        "chat_type",
+        "chat_id",
+        "text",
+        "reply_native_ref",
+        "reply_fallback_text",
+    }
+    if media:
+        # A media payload carries the retained descriptor; its caption may
+        # be empty because the filename names the send.
+        allowed.add("attachment")
     if (
         not {"chat_type", "chat_id", "text"} <= set(payload)
-        or set(payload)
-        - {"chat_type", "chat_id", "text", "reply_native_ref", "reply_fallback_text"}
+        or set(payload) - allowed
         or payload["chat_type"] != kind
         or type(payload["chat_id"]) is not int
         or payload["chat_id"] != number
         or not plain_text(text)
-        or not text.strip()
+        or (not media and not text.strip())
         or len(text.encode()) > config.max_text_bytes
     ):
         raise AdapterPermanentError("Invalid SimpleX addressing or rendered text")
+    if media:
+        descriptor = attachment_descriptor_from_event_payload(payload)
+        if descriptor is None or not descriptor.retained:
+            reason = (
+                descriptor.unavailable_reason
+                if descriptor is not None
+                else "not_retained"
+            )
+            raise AdapterPermanentError(f"attachment_unavailable:{reason}")
     reply_ref = payload.get("reply_native_ref")
     reply_fallback = payload.get("reply_fallback_text")
     if (reply_ref is None) != (reply_fallback is None):
@@ -174,6 +196,18 @@ def _record_item_id(record: Any) -> int | None:
 _RCV_TRANSFER_IN_FLIGHT = frozenset({"rcvAccepted", "rcvTransfer"})
 
 
+def _staged_filename(descriptor_name: str) -> str:
+    """Sanitize one descriptor filename into the staged basename.
+
+    The pinned sender derives the recipient-visible name from the staged
+    path's final component (``takeFileName``), so the basename must carry
+    the descriptor's name without path separators or control characters.
+    """
+    name = descriptor_name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(c if c.isalnum() or c in " .-_" else "_" for c in name)
+    return name.strip(" ._")[:120] or "attachment.bin"
+
+
 class SimplexChatAdapter(AdapterContract):
     platform = "simplexchat"
     role = AdapterRole.HYBRID
@@ -213,6 +247,7 @@ class SimplexChatAdapter(AdapterContract):
         self.inbound_attachment_unavailable = 0
         self.inbound_attachment_deferred = 0
         self.outbound_attachment_transfers = 0
+        self.outbound_staged_swept = 0
 
     async def start(self, ctx: AdapterContext) -> None:
         if self.session is not None:
@@ -523,6 +558,11 @@ class SimplexChatAdapter(AdapterContract):
                 inbox.initialize(channel)
                 await self._checkpoint(channel)
             await session.call("start")
+            # Native reception only starts here, so the staged-source sweep
+            # is the first reader after recovery: it walks the ledger, not
+            # history, and one inconclusive page read keeps a file for the
+            # next start.
+            await self._sweep_staged_sends(session)
             self._health_active = True
             self._set_state("healthy")
             self.task = asyncio.create_task(self._run())
@@ -1215,9 +1255,12 @@ class SimplexChatAdapter(AdapterContract):
                     row, event, provenance, edit
                 )
             await ctx.admit_inbound(event, provenance, attachment=attachment)
-            if attachment is not None and discard is not None:
-                # Core owns the retained bytes; the at-rest native copy
-                # under the adapter's state directory is scratch.
+            if discard is not None:
+                # The record is consumed: core owns the retained bytes,
+                # and a terminal unavailable descriptor will never read
+                # them. The at-rest native copy under the adapter's state
+                # directory is scratch either way; a failed admission
+                # leaves it in place for the replaying record.
                 await asyncio.to_thread(discard.unlink, True)
             if kind is None or carry_created:
                 # Created-admission evidence: only a decoded, admitted
@@ -1365,41 +1408,52 @@ class SimplexChatAdapter(AdapterContract):
         """Decide and acquire inbound attachment bytes before admission.
 
         Returns the event to admit, the verified plaintext bytes when they
-        were obtained, and the at-rest scratch path to discard once a
-        retained admission succeeded. Zero bytes move until every gate
+        were obtained, and the at-rest scratch path to discard once the
+        admission landed: a retained admission and a terminal unavailable
+        descriptor alike consume the record, so the at-rest native copy is
+        scratch either way, while a failed admission keeps it for the
+        replaying record. Zero bytes move until every gate
         passes: policy, durable admission, provenance, at-rest source
         shape, declared size. The read itself is bounded by one transfer
-        permit and the policy deadline; a transient failure defers a live
+        permit, the policy deadline and one byte past the policy cap: the
+        worker spills at most that window, so a lying declared size never
+        walks a whole oversized file through the worker to be measured. A
+        transient failure defers a live
         record through the shared bound and exhausts a recovered one
-        immediately, since recovery replay is already the retry.
+        immediately, since recovery replay is already the retry, while a
+        gone-at-rest source terminates permanently as ``content_missing``
+        instead of spending the bounded budget on a file that will not
+        return.
         """
         seam = self.ctx.attachments if self.ctx is not None else None
         descriptor = declared_descriptor_from_event_payload(event.payload)
         if descriptor is None:
             return event, None, None
+        native_file = row.get("file")
+        source = (
+            native_file.get("fileSource") if isinstance(native_file, Mapping) else None
+        )
+        source_path = source.get("filePath") if isinstance(source, Mapping) else None
+        if not isinstance(source_path, str) or not source_path:
+            self.inbound_attachment_unavailable += 1
+            return self._event_with_unavailable(event, "malformed_source"), None, None
+        # Every admission below consumes the record, terminal unavailable
+        # descriptor included, so the at-rest native copy is scratch from
+        # here on. A missing source has nothing left to discard.
+        at_rest = Path(source_path)
         if seam is None or not seam.policy.enabled:
             self.inbound_attachment_unavailable += 1
-            return self._event_with_unavailable(event, "policy_disabled"), None, None
+            return self._event_with_unavailable(event, "policy_disabled"), None, at_rest
         if self.ctx is None or self.ctx.admit_inbound is None:
             self.inbound_attachment_unavailable += 1
-            return self._event_with_unavailable(event, "not_retained"), None, None
+            return self._event_with_unavailable(event, "not_retained"), None, at_rest
         if provenance == "history":
             self.inbound_attachment_unavailable += 1
             return (
                 self._event_with_unavailable(event, "history_suppressed"),
                 None,
-                None,
+                at_rest,
             )
-        native_file = row.get("file")
-        source = (
-            native_file.get("fileSource") if isinstance(native_file, Mapping) else None
-        )
-        source_path = (
-            source.get("filePath") if isinstance(source, Mapping) else None
-        )
-        if not isinstance(source_path, str) or not source_path:
-            self.inbound_attachment_unavailable += 1
-            return self._event_with_unavailable(event, "malformed_source"), None, None
         crypto = source.get("cryptoArgs") if isinstance(source, Mapping) else None
         file_key = file_nonce = None
         if isinstance(crypto, Mapping):
@@ -1410,7 +1464,7 @@ class SimplexChatAdapter(AdapterContract):
         max_bytes = seam.policy.max_attachment_bytes
         if declared_size is not None and declared_size > max_bytes:
             self.inbound_attachment_unavailable += 1
-            return self._event_with_unavailable(event, "oversized"), None, None
+            return self._event_with_unavailable(event, "oversized"), None, at_rest
         timeout = float(seam.policy.transfer_timeout_seconds)
         _, spill_dir = self._attachment_dirs()
         spill = spill_dir / uuid4().hex
@@ -1423,14 +1477,21 @@ class SimplexChatAdapter(AdapterContract):
                         spill=str(spill),
                         file_key=file_key,
                         file_nonce=file_nonce,
+                        cap=max_bytes,
                         contained_deadline=True,
                     ),
                     timeout=timeout,
                 )
-                if (
-                    not isinstance(reply, Mapping)
-                    or reply.get("outcome") != "verified"
-                ):
+                outcome = reply.get("outcome") if isinstance(reply, Mapping) else None
+                if outcome == "missing":
+                    # Gone at source: terminal, never retried.
+                    self.inbound_attachment_unavailable += 1
+                    return (
+                        self._event_with_unavailable(event, "content_missing"),
+                        None,
+                        None,
+                    )
+                if outcome != "verified":
                     raise SessionError("SimpleX attachment read did not verify")
                 read_size = reply.get("size")
                 if type(read_size) is not int or read_size < 0:
@@ -1440,20 +1501,20 @@ class SimplexChatAdapter(AdapterContract):
                     return (
                         self._event_with_unavailable(event, "oversized"),
                         None,
-                        None,
+                        at_rest,
                     )
                 data = await asyncio.to_thread(spill.read_bytes)
         except AttachmentTransferPermitTimeoutError as exc:
             return self._defer_or_exhaust(
-                event, holder, provenance, f"permit acquisition: {exc}"
+                event, holder, provenance, f"permit acquisition: {exc}", at_rest
             )
-        except TimeoutError as exc:
+        except TimeoutError:
             return self._defer_or_exhaust(
-                event, holder, provenance, "attachment transfer timed out"
+                event, holder, provenance, "attachment transfer timed out", at_rest
             )
         except (SessionError, ValueError, OSError) as exc:
             return self._defer_or_exhaust(
-                event, holder, provenance, f"attachment read failed: {exc}"
+                event, holder, provenance, f"attachment read failed: {exc}", at_rest
             )
         finally:
             await asyncio.to_thread(spill.unlink, True)
@@ -1467,13 +1528,17 @@ class SimplexChatAdapter(AdapterContract):
         holder: _EditResolution | None,
         provenance: IngressProvenance,
         detail: str,
-    ) -> tuple[Any, None, None]:
+        discard: Path,
+    ) -> tuple[Any, None, Path]:
         """Defer a transient fetch failure, or exhaust into fetch_exhausted.
 
         Recovered rows exhaust immediately: recovery replay is already the
         retry, so one failed local read admits the event descriptor-only
         instead of pinning startup on a file that never returns. Live
-        records defer through the shared bounded holder first.
+        records defer through the shared bounded holder first, and a
+        deferral keeps the at-rest copy for the retrying record. An
+        exhausted admission consumes the record, so it discards the
+        receive scratch with it.
         """
         if (
             provenance != "recovered"
@@ -1490,7 +1555,7 @@ class SimplexChatAdapter(AdapterContract):
                 event.event_id,
                 detail,
             )
-        return self._event_with_unavailable(event, "fetch_exhausted"), None, None
+        return self._event_with_unavailable(event, "fetch_exhausted"), None, discard
 
     async def _latest_item_version(
         self, channel: str, item_id: int
@@ -1740,6 +1805,24 @@ class SimplexChatAdapter(AdapterContract):
             raise AdapterPermanentError(
                 "SimpleX requires matching delivery attempt provenance"
             )
+        # Media sends gate the attachment policy before anything reserves:
+        # a disabled policy stops outbound transfers of stored files too,
+        # and the refusal must not strand a reservation.
+        media = "attachment" in result.payload
+        content_ref: str | None = None
+        if media:
+            descriptor = attachment_descriptor_from_event_payload(result.payload)
+            if descriptor is None or not descriptor.retained:
+                reason = (
+                    descriptor.unavailable_reason
+                    if descriptor is not None
+                    else "not_retained"
+                )
+                raise AdapterPermanentError(f"attachment_unavailable:{reason}")
+            content_ref = descriptor.content_ref
+            seam = self.ctx.attachments if self.ctx is not None else None
+            if seam is None or not seam.policy.enabled:
+                raise AdapterPermanentError("attachment_unavailable:policy_disabled")
         # Resolve quote scope before reserving. If the profile/user/chat no
         # longer matches, freeze the readable fallback as the outgoing body.
         quoted_item_id = codec.quote_item_id(channel, reply_ref) if reply_ref else None
@@ -1753,6 +1836,7 @@ class SimplexChatAdapter(AdapterContract):
                 text,
                 reply_ref=reply_ref,
                 fallback_text=fallback_text,
+                content_ref=content_ref,
             )
             if not reserved and native_id is None:
                 raise ValueError(
@@ -1773,13 +1857,79 @@ class SimplexChatAdapter(AdapterContract):
                     if not available:
                         assert fallback_text is not None
                         text, quoted_item_id = fallback_text, None
-                records = await self.session.call(
-                    "send",
-                    chat_type=kind,
-                    chat_id=number,
-                    text=text,
-                    quoted_item_id=quoted_item_id,
-                )
+                staging: Path | None = None
+                if media:
+                    assert content_ref is not None and self.ctx is not None
+                    seam = self.ctx.attachments
+                    assert seam is not None
+                    # One permit covers loading the retained bytes and the
+                    # native send trigger; each stage carries the policy
+                    # deadline. Preparation failures release the unsent
+                    # reservation below: nothing reached the native queue,
+                    # so the attempt stays retryable and its reason stays
+                    # specific.
+                    try:
+                        stored = await self._load_attachment(
+                            seam, result.event_id, content_ref
+                        )
+                        staging = await self._stage_attachment(
+                            stored.data, descriptor.filename
+                        )
+                    except AttachmentContentUnavailableError as exc:
+                        self.ledger.release(provenance)
+                        raise AdapterPermanentError(
+                            f"attachment_unavailable:{exc.reason}"
+                        ) from None
+                    except AttachmentTransferPermitTimeoutError as exc:
+                        self.ledger.release(provenance)
+                        raise AdapterSendError(
+                            f"attachment transfer permit: {exc}", transient=True
+                        ) from None
+                    except TimeoutError:
+                        self.ledger.release(provenance)
+                        raise AdapterSendError(
+                            "attachment transfer timed out", transient=True
+                        ) from None
+                    except AdapterPermanentError:
+                        # The pre-stage oversize belt keeps its specific
+                        # classification: nothing was sent, so the
+                        # reservation releases instead of stranding the
+                        # outbox behind a generic uncertain handoff.
+                        self.ledger.release(provenance)
+                        raise
+                    except OSError as exc:
+                        # A failed staging write (full disk, lost scratch
+                        # directory) sent nothing: release for the retry
+                        # instead of the generic uncertain handoff.
+                        self.ledger.release(provenance)
+                        raise AdapterSendError(
+                            f"attachment staging failed: {exc}", transient=True
+                        ) from None
+                    # Durable before any native command bytes: an uncertain
+                    # submission leaves the row in the ledger. The pinned
+                    # sender stores the staged path in its agent store and a
+                    # background worker reads and encrypts the source after
+                    # this RPC returns (simplexmq ``xftpPrepareSendFile`` /
+                    # ``prepareFile``), so the file outlives the handoff and
+                    # the start sweep reclaims it only once a native read
+                    # proves the sender moved past the source.
+                    self.ledger.stage(provenance, str(staging))
+                    records = await self.session.call(
+                        "send",
+                        chat_type=kind,
+                        chat_id=number,
+                        text=text,
+                        quoted_item_id=quoted_item_id,
+                        file_path=str(staging),
+                    )
+                else:
+                    records = await self.session.call(
+                        "send",
+                        chat_type=kind,
+                        chat_id=number,
+                        text=text,
+                        quoted_item_id=quoted_item_id,
+                    )
                 if (
                     not isinstance(records, list)
                     or len(records) != 1
@@ -1791,29 +1941,54 @@ class SimplexChatAdapter(AdapterContract):
                     )
                 item = records[0].get("chatItem", {})
                 item_id = item.get("meta", {}).get("itemId")
+                msg_content = item.get("content", {}).get("msgContent", {})
+                direction_ok = item.get("chatDir", {}).get("type") == (
+                    "groupSnd" if kind == "group" else "directSnd"
+                )
+                if media:
+                    native_file = item.get("file")
+                    body_ok = (
+                        msg_content.get("type") == "file"
+                        and msg_content.get("text") == text
+                        and isinstance(native_file, Mapping)
+                        and type(native_file.get("fileId")) is int
+                        and native_file["fileId"] > 0
+                    )
+                else:
+                    body_ok = (
+                        msg_content.get("type") == "text"
+                        and msg_content.get("text") == text
+                    )
                 if (
                     type(item_id) is not int
                     or item_id <= 0
-                    or item.get("chatDir", {}).get("type")
-                    != ("groupSnd" if kind == "group" else "directSnd")
+                    or not direction_ok
                     or item.get("content", {}).get("type") != "sndMsgContent"
-                    or item.get("content", {}).get("msgContent", {}).get("type")
-                    != "text"
-                    or item.get("content", {}).get("msgContent", {}).get("text") != text
+                    or not body_ok
                 ):
                     raise ValueError("SimpleX native send identity or body differs")
                 native_id = codec.reference(channel, item_id)
+                if media:
+                    self.outbound_attachment_transfers += 1
                 self.ledger.accepted(provenance, native_id)
         except asyncio.CancelledError:
             # Cancellation after reserving may have reached the native queue.
             raise
         except SessionUnavailable:
-            # call() refused before writing to the worker. A retry is safe;
-            # do not strand this attempt in the handoff ledger.
-            self.ledger.release(provenance)
+            # call() refused before writing to the worker — the quote lookup
+            # or the send trigger itself. A retry is safe: release the
+            # unsent reservation and reclaim the staged file, which no
+            # native command bytes ever named.
+            await self._discard_staged_source(self.ledger.release(provenance))
             raise AdapterSendError(
-                "SimpleX session was unavailable before send"
+                "SimpleX session was unavailable before send", transient=True
             ) from None
+        except (AdapterPermanentError, AdapterSendError):
+            # Typed adapter failures keep their classification: the
+            # preparation handlers above already released the reservation
+            # they accompany, and a generic rewrap here would erase both
+            # the reason and the retryability.
+            raise
         except Exception:
             # Rejections returned by the SDK are NOT proven unsent: the native
             # API may have enqueued before reporting an error. Fail closed.
@@ -1830,6 +2005,137 @@ class SimplexChatAdapter(AdapterContract):
                 else "Reused an earlier persisted native handoff; no new text was submitted"
             ),
         )
+
+    async def _load_attachment(self, seam: Any, event_id: str, content_ref: str) -> Any:
+        """Load one event's retained bytes under a permit and the deadline."""
+        timeout = float(seam.policy.transfer_timeout_seconds)
+        async with seam.permits.acquire():
+            stored = await asyncio.wait_for(
+                seam.content.load_for_event(event_id, content_ref),
+                timeout=timeout,
+            )
+        max_bytes = seam.policy.max_attachment_bytes
+        if stored.size_bytes > max_bytes:
+            # Core never retains oversize, so this is a belt: refuse before
+            # any bytes stage rather than send past the operator budget.
+            raise AdapterPermanentError("attachment_unavailable:oversized")
+        return stored
+
+    async def _stage_attachment(self, data: bytes, filename: str) -> Path:
+        """Write retained bytes to one private staging file for the native send.
+
+        Each send stages under its own private directory, so the pinned
+        sender's ``takeFileName`` derivation advertises the descriptor's
+        filename to the recipient instead of an opaque UUID. The file
+        outlives the handoff until the start sweep proves native
+        ownership passed; a failed write removes its own partial file.
+        """
+        root = Path(self.config.state_dir) / "attachments" / "snd" / uuid4().hex
+        staging = root / _staged_filename(filename)
+        try:
+            await asyncio.to_thread(root.mkdir, 0o700, True, True)
+            await asyncio.to_thread(staging.write_bytes, data)
+        except BaseException:
+            await asyncio.to_thread(shutil.rmtree, root, True)
+            raise
+        return staging
+
+    @staticmethod
+    async def _discard_staged_source(staged: str | None) -> None:
+        """Reclaim one staged send's private directory, if any was bound."""
+        if staged is not None:
+            await asyncio.to_thread(shutil.rmtree, Path(staged).parent, True)
+
+    async def _sweep_staged_sends(self, session: SimplexChatSession) -> None:
+        """Release staged outbound sources native processing no longer needs.
+
+        The pinned sender stores the staged path in its agent store and its
+        background ``xftp_snd`` worker reads and encrypts the source after
+        the send command returned (simplexmq ``xftpPrepareSendFile`` and
+        ``prepareFile``), so deletion must wait for a verified native
+        ownership boundary: the sent item's file status moving past
+        ``sndStored`` — encryption finished, upload running from the
+        encrypted copy — or the item disappearing, which cancels its
+        transfer. Inconclusive reads keep the file for the next start.
+        Rows whose send never resolved natively match their source path
+        against the channel's newest page instead, and unmatched files
+        stay durable because the uncertain handoff may still have reached
+        the native queue. Best-effort per row: one failure keeps its file.
+        """
+        assert self.ledger is not None
+        for (
+            outbox,
+            attempt,
+            request,
+            native_id,
+            staged,
+        ) in self.ledger.staged_handoffs():
+            try:
+                channel = json.loads(request)[1]
+                kind, number = self.config.destination(channel)
+                item_id = (
+                    None if native_id is None else int(native_id.rsplit(":", 1)[1])
+                )
+                page = await session.call(
+                    "file_status",
+                    chat_type=kind,
+                    chat_id=number,
+                    before=None if item_id is None else item_id + 1,
+                    contained_deadline=True,
+                )
+                if self._staged_ownership_passed(page, item_id, staged):
+                    await asyncio.to_thread(shutil.rmtree, Path(staged).parent, True)
+                    self.ledger.clear_stage(outbox, attempt)
+                    self.outbound_staged_swept += 1
+            except SessionUnavailable:
+                break
+            except (SessionError, ValueError, OSError) as exc:
+                if self.ctx is not None:
+                    self.ctx.logger.warning(
+                        "simplexchat kept the staged source of %s attempt %s: %s",
+                        outbox,
+                        attempt,
+                        exc,
+                    )
+
+    @staticmethod
+    def _staged_ownership_passed(page: Any, item_id: int | None, staged: str) -> bool:
+        """Whether one staged source's native dependency provably ended.
+
+        A page read anchored just past the handoff's item names that item
+        when it still exists; its file status decides the boundary. A clean
+        read that cannot name the item proves it gone. The typed missing
+        anchor carries the newest page instead, so absence there is
+        inconclusive and keeps the file — a hard-deleted neighbor row must
+        not reclaim a source the worker may still be reading.
+        """
+        rows = page.get("chatItems") if isinstance(page, Mapping) else None
+        if not isinstance(rows, list):
+            return False
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            meta = row.get("meta")
+            if item_id is not None:
+                if isinstance(meta, Mapping) and meta.get("itemId") == item_id:
+                    status = _file_status(row.get("file"))
+                    # sndStored keeps the source: the sender may still be
+                    # reading it. Any later status — or a file-less row,
+                    # which carries no transfer — releases it.
+                    return status is None or status != "sndStored"
+                continue
+            native_file = row.get("file")
+            source = (
+                native_file.get("fileSource")
+                if isinstance(native_file, Mapping)
+                else None
+            )
+            if isinstance(source, Mapping) and source.get("filePath") == staged:
+                status = _file_status(native_file)
+                return status is None or status != "sndStored"
+        if item_id is None or page.get("anchor") == "missing":
+            return False
+        return True
 
     async def stop(self, timeout: float = 5.0) -> None:
         self._health_active = False
@@ -1923,4 +2229,5 @@ class SimplexChatAdapter(AdapterContract):
             "inbound_attachment_unavailable": self.inbound_attachment_unavailable,
             "inbound_attachment_deferred": self.inbound_attachment_deferred,
             "outbound_attachment_transfers": self.outbound_attachment_transfers,
+            "outbound_staged_swept": self.outbound_staged_swept,
         }

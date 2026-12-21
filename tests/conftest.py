@@ -375,44 +375,19 @@ class NativeSession:
             self.started = True
             return True
         if op == "history":
+            # Recovery must finish before reception starts; the sweep's
+            # post-start probes use their own `file_status` operation.
             assert (
                 not self.started
             ), "History recovery must finish before reception starts"
-            before = args.get("before")
-            if not before:
-                return {
-                    "chatInfo": info(),
-                    "chatItems": deepcopy(self.rows[-args["count"] :]),
-                }
-            remaining = self.anchor_deletions.get(before)
-            if remaining is not None:
-                if remaining > 0:
-                    self.anchor_deletions[before] = remaining - 1
-                else:
-                    # The counted anchor reads are served: the anchor row's
-                    # hard deletion lands between the last one and this read.
-                    self.rows = [
-                        row for row in self.rows if row["meta"]["itemId"] != before
-                    ]
-            if not any(row["meta"]["itemId"] == before for row in self.rows):
-                # The store fails a `before` anchor whose row no longer
-                # exists and the typed outcome carries the newest page.
-                return {
-                    "anchor": "missing",
-                    "chatInfo": info(),
-                    "chatItems": deepcopy(self.rows[-args["count"] :]),
-                }
-            rows = self.rows[
-                : next(
-                    i
-                    for i, row in enumerate(self.rows)
-                    if row["meta"]["itemId"] == before
-                )
-            ]
-            return {"chatInfo": info(), "chatItems": deepcopy(rows[-args["count"] :])}
+            return await self.history_page(args)
         if op == "events":
             result, self.events = self.events, []
             return result
+        if op == "file_status":
+            # One staged-source probe: same page read, but legitimate after
+            # reception started — the owner's sweep runs once per start.
+            return await self.history_page(args)
         if op == "quote_target":
             return True
         if op == "item_versions":
@@ -479,6 +454,39 @@ class NativeSession:
             Path(args["spill"]).write_bytes(payload)
             return {"outcome": "verified", "size": len(payload)}
         raise AssertionError(op)
+
+    async def history_page(self, args):
+        count = args.get("count", 64)
+        before = args.get("before")
+        if not before:
+            return {
+                "chatInfo": info(),
+                "chatItems": deepcopy(self.rows[-count:]),
+            }
+        remaining = self.anchor_deletions.get(before)
+        if remaining is not None:
+            if remaining > 0:
+                self.anchor_deletions[before] = remaining - 1
+            else:
+                # The counted anchor reads are served: the anchor row's
+                # hard deletion lands between the last one and this read.
+                self.rows = [
+                    row for row in self.rows if row["meta"]["itemId"] != before
+                ]
+        if not any(row["meta"]["itemId"] == before for row in self.rows):
+            # The store fails a `before` anchor whose row no longer
+            # exists and the typed outcome carries the newest page.
+            return {
+                "anchor": "missing",
+                "chatInfo": info(),
+                "chatItems": deepcopy(self.rows[-count:]),
+            }
+        rows = self.rows[
+            : next(
+                i for i, row in enumerate(self.rows) if row["meta"]["itemId"] == before
+            )
+        ]
+        return {"chatInfo": info(), "chatItems": deepcopy(rows[-count:])}
 
     def incoming(self, row):
         self.versions.setdefault(row["meta"]["itemId"], [baseline_version(row)])

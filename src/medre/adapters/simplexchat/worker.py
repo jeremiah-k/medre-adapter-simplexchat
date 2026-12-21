@@ -575,6 +575,21 @@ async def main() -> None:
                         }
                         if quote is not None:
                             composed["quotedItemId"] = quote
+                        file_path = args.get("file_path")
+                        if file_path is not None:
+                            # Files are sent as part of the message: the
+                            # staged file rides ComposedMessage.fileSource
+                            # and the caption rides msgContent.
+                            if (
+                                not isinstance(file_path, str)
+                                or not os.path.isabs(file_path)
+                            ):
+                                raise ValueError("Invalid native file source")
+                            composed["msgContent"] = {
+                                "type": "file",
+                                "text": args["text"],
+                            }
+                            composed["fileSource"] = {"filePath": file_path}
                         result = await api.api_send_messages(
                             {"chatType": args["chat_type"], "chatId": args["chat_id"]},
                             [cast("T.ComposedMessage", composed)],

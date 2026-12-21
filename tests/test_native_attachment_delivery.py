@@ -1,0 +1,451 @@
+"""Outbound attachment delivery: rendering, seam transfer, and fake parity.
+
+``message.file`` events render as a file send whose wire payload is the
+existing text contract plus the retained descriptor — no bytes, no source
+paths. Delivery loads the retained bytes through the runtime-injected seam
+under the policy budget, stages them for the native send, and cleans the
+staging file afterwards. An unavailable descriptor fails closed in the
+renderer; it never substitutes text for a file.
+"""
+
+import asyncio
+import os
+from pathlib import Path
+
+import pytest
+from conftest import (
+    NOW,
+    NativeSession,
+    attachment_seam,
+    item,
+    stored_content_stub,
+)
+from medre.core.contracts.adapter import AdapterPermanentError, AdapterSendError
+from medre.core.events.attachments import ATTACHMENT_PAYLOAD_KEY
+from medre.core.events.canonical import CanonicalEvent
+from medre.core.events.delivery import DeliveryAttemptProvenance
+from medre.core.events.metadata import EventMetadata
+from medre.core.rendering.renderer import RenderingContext, RenderingResult
+
+from medre.adapters.simplexchat.adapter import SimplexChatAdapter, validate_payload
+from medre.adapters.simplexchat.codec import SimplexChatCodec
+from medre.adapters.simplexchat.config import SimplexChatConfig
+from medre.adapters.simplexchat.fake import FakeSimplexChatAdapter
+from medre.adapters.simplexchat.renderer import (
+    SimplexAttachmentUnavailableError,
+    SimplexChatRenderer,
+)
+from medre.adapters.simplexchat.state import HandoffLedger
+
+CONTENT_REF = "sha256:" + "ab" * 32
+
+
+def file_event(*, body="see attached", descriptor=None):
+    if descriptor is None:
+        descriptor = {
+            "kind": "file",
+            "filename": "report.pdf",
+            "mime_type": "application/pdf",
+            "size_bytes": 4,
+            "content_ref": CONTENT_REF,
+        }
+    return CanonicalEvent(
+        event_id="evt-file",
+        event_kind="message.file",
+        schema_version=1,
+        timestamp=NOW,
+        source_adapter="other",
+        source_transport_id="peer",
+        source_channel_id="other:1",
+        parent_event_id=None,
+        lineage=(),
+        relations=(),
+        payload={"body": body, ATTACHMENT_PAYLOAD_KEY: descriptor},
+        source_native_ref=None,
+        metadata=EventMetadata(),
+    )
+
+
+def render_context(**overrides):
+    values = {
+        "delivery_strategy": "direct",
+        "target_adapter": "sx",
+        "target_channel": "group:1",
+        "target_platform": "simplexchat",
+    }
+    values.update(overrides)
+    return RenderingContext(**values)
+
+
+def media_provenance():
+    return DeliveryAttemptProvenance(
+        "evt-file", "plan-media", "sx", "group:1", "outbox-media", 1, "live"
+    )
+
+
+async def rendered_media(event=None, **context):
+    config = SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    renderer = SimplexChatRenderer({"sx": config})
+    event = event if event is not None else file_event()
+    return await renderer.render(event, render_context(**context))
+
+
+def media_result(**payload):
+    return RenderingResult(
+        event_id="evt-file",
+        target_adapter="sx",
+        target_channel="group:1",
+        attempt_provenance=media_provenance(),
+        payload={
+            "text": "see attached",
+            "chat_type": "group",
+            "chat_id": 1,
+            ATTACHMENT_PAYLOAD_KEY: {
+                "kind": "file",
+                "filename": "report.pdf",
+                "size_bytes": 4,
+                "content_ref": CONTENT_REF,
+            },
+            **payload,
+        },
+    )
+
+
+def live_adapter(tmp_path, seam=None, session=None):
+    prefix = tmp_path / "profile"
+    prefix.with_name("profile_chat.db").touch()
+    config = SimplexChatConfig(
+        "sx",
+        database_prefix=str(prefix),
+        state_dir=str(tmp_path / "state"),
+        chats=("group:1",),
+        relay_prefix="",
+        poll_interval_seconds=0.01,
+    )
+    session = session if session is not None else NativeSession(config)
+    from conftest import context_with
+
+    ctx, _ = context_with(attachments=seam)()
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    adapter.ctx = ctx
+    adapter.state = "healthy"
+    adapter.session = session
+    adapter.ledger = HandoffLedger(tmp_path / "ledger.db")
+    adapter.codec = SimplexChatCodec(config, "p1")
+    return adapter, session, ctx
+
+
+async def test_renders_media_payload_with_retained_descriptor():
+    result = await rendered_media()
+    assert result.payload["text"] == "see attached"
+    assert result.payload["chat_type"] == "group"
+    descriptor = result.payload[ATTACHMENT_PAYLOAD_KEY]
+    assert descriptor["content_ref"] == CONTENT_REF
+    assert descriptor["filename"] == "report.pdf"
+
+
+async def test_empty_caption_falls_back_to_the_filename():
+    result = await rendered_media(file_event(body=""))
+    assert result.payload["text"] == "report.pdf"
+
+
+async def test_unavailable_descriptor_fails_closed():
+    event = file_event(
+        descriptor={
+            "kind": "file",
+            "filename": "report.pdf",
+            "unavailable_reason": "quota_exceeded",
+        }
+    )
+    with pytest.raises(SimplexAttachmentUnavailableError, match="quota_exceeded"):
+        await rendered_media(event)
+
+
+async def test_missing_descriptor_fails_closed():
+    import msgspec
+
+    event = msgspec.structs.replace(file_event(), payload={"body": "x"})
+    with pytest.raises(SimplexAttachmentUnavailableError, match="not_retained"):
+        await rendered_media(event)
+
+
+def test_validate_payload_accepts_media_contract():
+    config = SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    result = media_result()
+    result.payload["text"] = ""
+    kind, number, text, reply_ref, fallback = validate_payload(result, config)
+    assert (kind, number, text, reply_ref, fallback) == ("group", 1, "", None, None)
+
+
+def test_validate_payload_refuses_unavailable_media():
+    config = SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    result = media_result(
+        **{
+            ATTACHMENT_PAYLOAD_KEY: {
+                "kind": "file",
+                "filename": "report.pdf",
+                "unavailable_reason": "policy_disabled",
+            }
+        }
+    )
+    with pytest.raises(AdapterPermanentError, match="policy_disabled"):
+        validate_payload(result, config)
+
+
+async def test_deliver_loads_bytes_through_the_seam_and_sends(tmp_path):
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    adapter, session, ctx = live_adapter(tmp_path, seam)
+    try:
+        handoff = await adapter.deliver(media_result())
+        (call,) = session.sent_files
+        staging = Path(call["file_path"])
+        assert staging.parent.parent == tmp_path / "state" / "attachments" / "snd"
+        assert staging.parent.name != ""
+        # The staged basename keeps the descriptor's filename: the pinned
+        # sender advertises takeFileName of the staged path to the peer.
+        assert staging.name == "report.pdf"
+        assert call["chat_type"] == "group"
+        assert call["text"] == "see attached"
+        # The staged source outlives the handoff: the pinned sender reads
+        # and encrypts it on a background worker after the send returns,
+        # and the start sweep owns its release.
+        assert await asyncio.to_thread(os.path.exists, staging)
+        assert await asyncio.to_thread(staging.read_bytes) == b"ABCD"
+        ((outbox, attempt, request, native_id, staged),) = (
+            adapter.ledger.staged_handoffs()
+        )
+        assert staged == str(staging)
+        assert native_id.endswith("item:100")
+        assert handoff.native_message_id.endswith("item:100")
+    finally:
+        adapter.ledger.close()
+
+
+async def test_deliver_staging_failure_releases_the_reservation(tmp_path):
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    adapter, session, ctx = live_adapter(tmp_path, seam)
+    try:
+        # The send scratch path is occupied by a regular file, so the
+        # staging write fails before any native command bytes.
+        scratch = tmp_path / "state" / "attachments"
+        await asyncio.to_thread(scratch.mkdir, 0o700, True, True)
+        await asyncio.to_thread((scratch / "snd").write_bytes, b"occupied")
+        with pytest.raises(AdapterSendError, match="staging failed"):
+            await adapter.deliver(media_result())
+        assert session.sent == []
+        # Nothing reached the native queue, so the attempt stays retryable.
+        reserved, _ = adapter.ledger.reserve(media_provenance(), "group:1", "x")
+        assert reserved
+    finally:
+        adapter.ledger.close()
+
+
+async def test_deliver_oversized_belt_keeps_its_reason_and_releases(tmp_path):
+    seam = attachment_seam(
+        content=stored_content_stub(b"ABCDEF"), max_attachment_bytes=4
+    )
+    adapter, session, ctx = live_adapter(tmp_path, seam)
+    try:
+        with pytest.raises(
+            AdapterPermanentError, match="attachment_unavailable:oversized"
+        ):
+            await adapter.deliver(media_result())
+        assert session.sent == []
+        reserved, _ = adapter.ledger.reserve(media_provenance(), "group:1", "x")
+        assert reserved
+    finally:
+        adapter.ledger.close()
+
+
+def resumable(tmp_path, seam, session, config=None):
+    """A restart-shaped adapter over the same durable state directory.
+
+    ``live_adapter`` pre-wires the session for handoff tests that never
+    start; a restart-shaped instance drops that wiring and lets ``start``
+    reopen the ledger and inbox at the same durable paths, so staged
+    rows survive the restart.
+    """
+    resumed, _, ctx = live_adapter(tmp_path, seam, session)
+    resumed.ledger.close()
+    resumed.session = None
+    resumed.state = "unknown"
+    return resumed, ctx
+
+
+def sent_item(number=100, *, status="sndComplete", source=None):
+    row = item(
+        number,
+        chatDir={"type": "groupSnd"},
+        content={
+            "type": "sndMsgContent",
+            "msgContent": {"type": "file", "text": "see attached"},
+        },
+    )
+    native_file: dict[str, object] = {
+        "fileId": 900,
+        "fileName": "report.pdf",
+        "fileSize": 4,
+        "fileStatus": {"type": status},
+        "fileProtocol": "XFTP",
+    }
+    if source is not None:
+        native_file["fileSource"] = source
+    row["file"] = native_file
+    return row
+
+
+async def test_start_sweep_releases_staged_source_past_its_native_boundary(
+    tmp_path,
+):
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    session = NativeSession(
+        SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    )
+    adapter, ctx = resumable(tmp_path, seam, session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(media_result())
+        (call,) = session.sent_files
+        staging = Path(call["file_path"])
+        assert await asyncio.to_thread(os.path.exists, staging)
+    finally:
+        await adapter.stop()
+    # The pinned sender finished with the source: its item re-reads with a
+    # status past sndStored, and the next start's sweep reclaims the file.
+    session.rows = [sent_item(100, status="sndComplete")]
+    session.started = False  # a fresh native process
+    resumed, resumed_ctx = resumable(tmp_path, seam, session)
+    await resumed.start(resumed_ctx)
+    try:
+        assert not await asyncio.to_thread(os.path.exists, staging)
+        assert resumed.ledger.staged_handoffs() == []
+        assert resumed.outbound_staged_swept == 1
+    finally:
+        await resumed.stop()
+
+
+async def test_start_sweep_keeps_a_source_still_at_snd_stored(tmp_path):
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    session = NativeSession(
+        SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    )
+    adapter, ctx = resumable(tmp_path, seam, session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(media_result())
+        (call,) = session.sent_files
+        staging = Path(call["file_path"])
+    finally:
+        await adapter.stop()
+    session.rows = [sent_item(100, status="sndStored")]
+    session.started = False  # a fresh native process
+    resumed, resumed_ctx = resumable(tmp_path, seam, session)
+    await resumed.start(resumed_ctx)
+    try:
+        # The sender may still be reading the source; the sweep keeps it
+        # durable and the ledger row keeps pointing at it.
+        assert await asyncio.to_thread(os.path.exists, staging)
+        assert len(resumed.ledger.staged_handoffs()) == 1
+        assert resumed.outbound_staged_swept == 0
+    finally:
+        await resumed.stop()
+
+
+async def test_start_sweep_matches_an_uncertain_rows_staged_source(tmp_path):
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    session = NativeSession(
+        SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    )
+    adapter, ctx = resumable(tmp_path, seam, session)
+    await adapter.start(ctx)
+    try:
+        provenance = media_provenance()
+        reserved, _ = adapter.ledger.reserve(provenance, "group:1", "uncertain")
+        assert reserved
+        root = tmp_path / "state" / "attachments" / "snd" / ("b" * 32)
+        await asyncio.to_thread(root.mkdir, 0o700, True, True)
+        staged = root / "report.pdf"
+        await asyncio.to_thread(staged.write_bytes, b"ABCD")
+        adapter.ledger.stage(provenance, str(staged))
+    finally:
+        await adapter.stop()
+    # The uncertain send did reach the queue: the channel's newest page
+    # names the staged path and its item has moved past sndStored, so the
+    # sweep releases the file without a native identity in the ledger.
+    session.rows = [
+        sent_item(100, status="sndComplete", source={"filePath": str(staged)})
+    ]
+    session.started = False  # a fresh native process
+    resumed, resumed_ctx = resumable(tmp_path, seam, session)
+    await resumed.start(resumed_ctx)
+    try:
+        assert not staged.exists()
+    finally:
+        await resumed.stop()
+
+
+async def test_deliver_policy_disabled_fails_permanent(tmp_path):
+    adapter, session, ctx = live_adapter(tmp_path, seam=None)
+    try:
+        with pytest.raises(AdapterPermanentError, match="policy_disabled"):
+            await adapter.deliver(media_result())
+        assert session.sent == []
+    finally:
+        adapter.ledger.close()
+
+
+async def test_deliver_content_unavailable_fails_permanent(tmp_path):
+    seam = attachment_seam()
+    seam.content.refuse(CONTENT_REF, "integrity_failed")
+    adapter, session, ctx = live_adapter(tmp_path, seam)
+    try:
+        with pytest.raises(AdapterPermanentError, match="integrity_failed"):
+            await adapter.deliver(media_result())
+        assert session.sent == []
+    finally:
+        adapter.ledger.close()
+
+
+async def test_deliver_permit_contention_is_transient(tmp_path):
+    seam = attachment_seam(max_concurrent=1, transfer_timeout_seconds=0.05)
+    adapter, session, ctx = live_adapter(tmp_path, seam)
+    holder = seam.permits.acquire()
+    await holder.__aenter__()
+    try:
+        with pytest.raises(AdapterSendError):
+            await adapter.deliver(media_result())
+    finally:
+        await holder.__aexit__(None, None, None)
+    assert session.sent == []
+    # The unsubmitted reservation releases cleanly for the retry.
+    reserved, _ = adapter.ledger.reserve(media_provenance(), "group:1", "x")
+    assert reserved
+    adapter.ledger.close()
+
+
+async def test_fake_deliver_records_the_media_contract():
+    config = SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    fake = FakeSimplexChatAdapter("sx", config)
+    fake.state = "healthy"
+    await fake.deliver(media_result())
+    (record,) = fake.delivered_attachments
+    assert record["content_ref"] == CONTENT_REF
+    assert record["filename"] == "report.pdf"
+
+
+async def test_fake_deliver_refuses_unavailable_media():
+    config = SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    fake = FakeSimplexChatAdapter("sx", config)
+    fake.state = "healthy"
+    result = media_result(
+        **{
+            ATTACHMENT_PAYLOAD_KEY: {
+                "kind": "file",
+                "filename": "report.pdf",
+                "unavailable_reason": "oversized",
+            }
+        }
+    )
+    with pytest.raises(AdapterPermanentError, match="oversized"):
+        await fake.deliver(result)
+    assert fake.delivered_attachments == []

@@ -9,8 +9,10 @@ from medre.core.contracts.adapter import (
     AdapterContext,
     AdapterHandoffResult,
     AdapterInfo,
+    AdapterPermanentError,
     AdapterSendError,
 )
+from medre.core.events.attachments import attachment_descriptor_from_event_payload
 from medre.core.events.canonical import CanonicalEvent
 from medre.core.rendering.renderer import RenderingResult
 from medre.core.supervision.diagnostic_contract import COMMON_DIAGNOSTIC_KEYS
@@ -45,6 +47,7 @@ class FakeSimplexChatAdapter(SimplexChatAdapter):
             )
         super().__init__(config or SimplexChatConfig(adapter_id, chats=("group:1",)))
         self.delivered_payloads: list[RenderingResult] = []
+        self.delivered_attachments: list[dict[str, object]] = []
 
     async def start(self, ctx: AdapterContext) -> None:
         self.ctx = ctx
@@ -60,6 +63,18 @@ class FakeSimplexChatAdapter(SimplexChatAdapter):
             raise AdapterSendError("SimpleX fake is not started")
         self.delivered_payloads.append(result)
         del self.delivered_payloads[:-1000]
+        if "attachment" in result.payload:
+            # SDK-free parity for the media contract: the retained
+            # descriptor is what the offline fake can record — bytes and
+            # native uploads stay live-tier behavior.
+            descriptor = attachment_descriptor_from_event_payload(result.payload)
+            if descriptor is None or not descriptor.retained:
+                raise AdapterPermanentError(
+                    "attachment_unavailable:"
+                    + (descriptor.unavailable_reason if descriptor else "not_retained")
+                )
+            self.delivered_attachments.append(descriptor.to_payload())
+            del self.delivered_attachments[:-1000]
         return AdapterHandoffResult(
             native_message_id=f"fake-simplexchat:{uuid4().hex}",
             native_channel_id=result.target_channel,
