@@ -1755,11 +1755,16 @@ class SimplexChatAdapter(AdapterContract):
             if self._spill_reclaims:
                 # A timed-out contained read can still write its spill
                 # after this caller's own unlink: re-reclaim every cycle
-                # until the session's late awaits retire, which proves
-                # every abandoned read has landed or died.
-                await asyncio.to_thread(self._unlink_spills)
+                # until the session's late awaits retire. The worker
+                # writes its spill before replying, so an unretired late
+                # read is a spill this pass could race: the final pass
+                # runs only once no late read remains, and tracking
+                # clears only behind that pass.
                 if not session.late_awaits:
+                    await asyncio.to_thread(self._unlink_spills)
                     self._spill_reclaims.clear()
+                else:
+                    await asyncio.to_thread(self._unlink_spills)
             try:
                 # The native queue drains every cycle, deferrals included:
                 # a head edit held for an unverified lookup must not stop
@@ -1773,10 +1778,12 @@ class SimplexChatAdapter(AdapterContract):
                     if not isinstance(records, list):
                         raise AdapterPermanentError("Malformed SimpleX event batch")
                     # A successful poll only issues once no late await
-                    # remains: any spill a retired contained read wrote
-                    # has landed, and the cycle-top pass already removed
-                    # it — the reclaim set empties with the marker.
-                    if not session.late_awaits:
+                    # remains, and the worker writes its spill before
+                    # replying: every spill a retired contained read
+                    # could write has landed by now, so the final unlink
+                    # pass runs before the tracking set it feeds clears.
+                    if not session.late_awaits and self._spill_reclaims:
+                        await asyncio.to_thread(self._unlink_spills)
                         self._spill_reclaims.clear()
                     # Every record carries its own resolution holder, so a
                     # retried record reuses its resolved edit while later
