@@ -753,8 +753,7 @@ def test_file_sends_stay_within_the_sender_lifecycle():
     record["sender_worker"]["stopped_ns"] = 2400
     refusals = validate(record)
     assert any(
-        "file_transfer: send postdates the sender stop" in reason
-        for reason in refusals
+        "file_transfer: send postdates the sender stop" in reason for reason in refusals
     )
     assert any(
         "file_transfer: oversize send postdates the sender stop" in reason

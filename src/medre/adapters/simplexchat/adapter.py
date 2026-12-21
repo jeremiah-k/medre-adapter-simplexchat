@@ -266,7 +266,13 @@ async def _release_after_native_read(
             and not session.failed
             and (session.process is None or session.process.returncode is None)
         ):
-            await asyncio.sleep(0.05)
+            # The session's wake event fires on reader activity; the
+            # short timeout keeps the poll bounded even without one, and
+            # the worker-side read deadline bounds the whole wait.
+            try:
+                await asyncio.wait_for(asyncio.shield(session.wake.wait()), 0.05)
+            except TimeoutError:
+                pass
     finally:
         await permit_cm.__aexit__(None, None, None)
 
@@ -2541,7 +2547,9 @@ class SimplexChatAdapter(AdapterContract):
             )
             inflight.append(mkdir)
             await asyncio.shield(mkdir)
-            write = asyncio.create_task(asyncio.to_thread(_write_durable, staging, data))
+            write = asyncio.create_task(
+                asyncio.to_thread(_write_durable, staging, data)
+            )
             inflight.append(write)
             await asyncio.shield(write)
         except BaseException:

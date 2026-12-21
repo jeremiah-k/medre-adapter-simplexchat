@@ -112,8 +112,8 @@ async def test_receive_scratch_cleanup_failure_keeps_the_admission(
     """
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
     at_rest = Path(tmp_path / "state" / "attachments" / "rcv" / "22-7")
-    at_rest.parent.mkdir(parents=True, exist_ok=True)
-    at_rest.write_bytes(PAYLOAD)
+    await asyncio.to_thread(at_rest.parent.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(at_rest.write_bytes, PAYLOAD)
     session.files_by_path[str(at_rest)] = PAYLOAD
     real_unlink = Path.unlink
 
@@ -721,11 +721,14 @@ async def test_native_read_permit_releases_after_the_late_awaits_retire():
     """
     from types import SimpleNamespace
 
-    from medre.adapters.simplexchat.adapter import _release_after_native_read
     from medre.core.ingress.content import AttachmentTransferPermitTimeoutError
 
+    from medre.adapters.simplexchat.adapter import _release_after_native_read
+
     seam = attachment_seam(transfer_timeout_seconds=0.05)
-    session = SimpleNamespace(late_awaits={"stalled"}, failed=False, process=None)
+    session = SimpleNamespace(
+        late_awaits={"stalled"}, failed=False, process=None, wake=asyncio.Event()
+    )
     read_task: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     permit_cm = seam.permits.acquire()
     await permit_cm.__aenter__()
@@ -749,7 +752,9 @@ async def test_native_read_permit_releases_after_the_late_awaits_retire():
         await asyncio.wait_for(reaper, 2)
 
     # A confirmed-dead worker releases without waiting for retirement.
-    dead = SimpleNamespace(late_awaits={"stuck"}, failed=True, process=None)
+    dead = SimpleNamespace(
+        late_awaits={"stuck"}, failed=True, process=None, wake=asyncio.Event()
+    )
     seam2 = attachment_seam(transfer_timeout_seconds=0.05)
     finished: asyncio.Future[None] = asyncio.get_running_loop().create_future()
     finished.set_result(None)

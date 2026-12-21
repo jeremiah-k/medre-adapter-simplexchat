@@ -121,9 +121,7 @@ def media_result(**payload):
     )
 
 
-async def test_staging_synchronizes_bytes_and_directory_entries(
-    tmp_path, monkeypatch
-):
+async def test_staging_synchronizes_bytes_and_directory_entries(tmp_path, monkeypatch):
     """The staged source is synchronized before the send can record it.
 
     Native acceptance is durable the moment the send returns and an
@@ -148,9 +146,7 @@ async def test_staging_synchronizes_bytes_and_directory_entries(
         synced.append(fd)
         return real_fsync(fd)
 
-    monkeypatch.setattr(
-        "medre.adapters.simplexchat.adapter.os.fsync", recording_fsync
-    )
+    monkeypatch.setattr("medre.adapters.simplexchat.adapter.os.fsync", recording_fsync)
     staged = await adapter._stage_attachment(b"staged-bytes", "report.bin")
     monkeypatch.undo()
     assert staged.name == "report.bin"

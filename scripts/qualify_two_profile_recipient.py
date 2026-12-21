@@ -1119,9 +1119,7 @@ def _check_case_bindings(record: dict[str, Any], errors: list[str]) -> None:
                     "file_transfer: the refusal must record a file descriptor"
                 )
             if not isinstance(refusal.get("event_id"), str) or not refusal["event_id"]:
-                errors.append(
-                    "file_transfer oversize_refusal: event identity required"
-                )
+                errors.append("file_transfer oversize_refusal: event identity required")
             if refusal.get("channel") != recipient_target:
                 errors.append("file_transfer: refusal on another channel")
             if refusal.get("provenance") != "live":
