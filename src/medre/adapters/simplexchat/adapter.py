@@ -1414,6 +1414,17 @@ class SimplexChatAdapter(AdapterContract):
             self.inbound_attachment_unavailable += 1
             await ctx.admit_inbound(event, "live")
             return item_id
+        # Receipt-time eligibility: the completed transfer admits only if
+        # this row decodes. The invitation row carries the same identity,
+        # caption and sender-visibility gates the completed row will
+        # present — a group member this profile does not render among
+        # them — so a descriptor-shaped decode is the receipt check. A row
+        # the codec will never admit must not create receive scratch its
+        # completion pass would never clean: the invitation drops exactly
+        # as its completion would. The reason only shapes the discarded
+        # descriptor; the decode result itself is never admitted.
+        if codec.decode(info, row, file_only_reason="not_retained") is None:
+            return None
         file_id = native_file.get("fileId")
         destination = self._transfer_destination(item_id, file_id)
         try:

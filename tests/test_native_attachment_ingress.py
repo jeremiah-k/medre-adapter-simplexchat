@@ -403,6 +403,25 @@ async def test_abandoned_read_reclaims_a_late_spill(tmp_path):
         await stopped(adapter)
 
 
+async def test_hidden_member_invitation_never_requests_the_transfer(tmp_path):
+    """A member this profile does not render can never admit the completed
+    transfer: the invitation must not create receive scratch its completion
+    pass would never clean, so the receipt decision runs the codec's
+    eligibility gates first."""
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    seed_transfer(session)
+    await started(adapter, ctx)
+    try:
+        row = file_item(41)
+        row["chatDir"]["groupMember"]["memberSettings"] = {"showMessages": False}
+        session.incoming(row)
+        await wait_until(lambda: not session.events)
+        assert session.receive_calls == []
+        assert ctx.admit_inbound.await_count == 0
+    finally:
+        await stopped(adapter)
+
+
 @pytest.mark.parametrize("mode", ["session", "failed"])
 async def test_transfer_acceptance_failure_stays_retryable_then_drops(tmp_path, mode):
     """A failed acceptance retries through the shared bound, then drops.
