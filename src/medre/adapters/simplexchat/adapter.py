@@ -1434,13 +1434,36 @@ class SimplexChatAdapter(AdapterContract):
                 _UNVERIFIED_EDIT_DEFERRAL_LIMIT,
             )
             return None
-        if not isinstance(outcome, Mapping) or outcome.get("outcome") != "accepted":
+        reply = outcome.get("outcome") if isinstance(outcome, Mapping) else None
+        if reply == "cancelled":
             self.inbound_attachment_unavailable += 1
             ctx.logger.warning(
                 "simplexchat dropped the file invitation of item %s in %s:"
-                " the native transfer refused acceptance",
+                " the sender cancelled the transfer",
                 item_id,
                 channel,
+            )
+            return None
+        if reply != "accepted":
+            # A failed acceptance — the native command erroring, or an
+            # unexpected reply shape — is transient exactly like the
+            # session-level failure above: the worker reports the typed
+            # outcome instead of raising, so the same bounded deferral
+            # retries it before the invitation drops past the bound.
+            if (
+                holder is not None
+                and holder.deferrals < _UNVERIFIED_EDIT_DEFERRAL_LIMIT
+            ):
+                raise NativeAttachmentDeferred(
+                    "SimpleX file acceptance did not complete"
+                )
+            self.inbound_attachment_unavailable += 1
+            ctx.logger.warning(
+                "simplexchat dropped the file invitation of item %s in %s:"
+                " native acceptance stayed unconfirmed past %d deferrals",
+                item_id,
+                channel,
+                _UNVERIFIED_EDIT_DEFERRAL_LIMIT,
             )
             return None
         return None

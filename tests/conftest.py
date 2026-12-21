@@ -355,6 +355,20 @@ class NativeSession:
         self.pending_files = {}
         self.files_by_path = {}
         self.fail_receive = False
+        # The worker's typed transient: the native acceptance errors and
+        # the reply reports {"outcome": "failed"} instead of raising.
+        self.failed_receive = False
+        # The sender cancelled before the transfer started: the pinned
+        # terminal reply the invitation drop handles without retrying.
+        self.cancelled_receive = False
+        self.fail_read = False
+        # A contained read that errors while its worker keeps running:
+        # the spill write lands after the caller's own cleanup, which is
+        # exactly the abandoned-read lifecycle the drain reclaims.
+        self.fail_read_with_late_spill = False
+        self.late_spill_writes: list[str] = []
+        self.receive_calls = []
+        self.read_calls = []
         # The session surface the drain loop consults around refusals:
         # liveness for the degrade-vs-stop decision, and the late-await
         # marker that refuses non-contained polls.
@@ -364,14 +378,6 @@ class NativeSession:
         # When set, the events poll refuses pre-wire like a session with a
         # late contained read outstanding.
         self.refuse_events = False
-        self.fail_read = False
-        # A contained read that errors while its worker keeps running:
-        # the spill write lands after the caller's own cleanup, which is
-        # exactly the abandoned-read lifecycle the drain reclaims.
-        self.fail_read_with_late_spill = False
-        self.late_spill_writes: list[str] = []
-        self.receive_calls = []
-        self.read_calls = []
         # A hard-deleted history row: the store stops returning it, and a
         # `before` pagination anchor naming it fails with the store's
         # chatItemNotFound. The count is the number of successful anchor
@@ -396,7 +402,6 @@ class NativeSession:
                 not self.started
             ), "History recovery must finish before reception starts"
             return await self.history_page(args)
-        if op == "events":
         if op == "events":
             if self.refuse_events:
                 # The real session refuses non-contained polls pre-wire
@@ -488,6 +493,10 @@ class NativeSession:
             self.receive_calls.append(args)
             if self.fail_receive:
                 raise SessionError("native acceptance failed")
+            if self.failed_receive:
+                return {"outcome": "failed"}
+            if self.cancelled_receive:
+                return {"outcome": "cancelled"}
             destination = args["destination"]
             payload = self.pending_files.get(args["file_id"], b"")
             await asyncio.to_thread(Path(destination).write_bytes, payload)
@@ -524,9 +533,7 @@ class NativeSession:
                 # source whose plaintext must exceed the cap reports the
                 # bound without ever decrypting.
                 try:
-                    at_rest = await asyncio.to_thread(
-                        os.path.getsize, args["path"]
-                    )
+                    at_rest = await asyncio.to_thread(os.path.getsize, args["path"])
                 except OSError:
                     at_rest = None
                 if at_rest is not None and at_rest - 16 > args["cap"]:

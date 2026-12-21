@@ -13,6 +13,7 @@ descriptor-only.
 import asyncio
 from pathlib import Path
 
+import pytest
 from conftest import (
     NativeSession,
     attachment_seam,
@@ -317,7 +318,7 @@ async def test_lying_encrypted_source_admits_oversized_without_a_read(tmp_path):
     verdict consumes the record, and no full plaintext ever allocates.
     """
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
-    at_rest = tmp_path / "state" / "attachments" / "rcv" / "rcv" / "35-7"
+    at_rest = tmp_path / "state" / "attachments" / "rcv" / "35-7"
     at_rest.parent.mkdir(parents=True, exist_ok=True)
     at_rest.write_bytes(b"?" * (4 * 1024))  # plaintext 4080 > cap 1024
     session.files_by_path[str(at_rest)] = b"?" * (4 * 1024)
@@ -402,14 +403,42 @@ async def test_abandoned_read_reclaims_a_late_spill(tmp_path):
         await stopped(adapter)
 
 
-async def test_transfer_acceptance_failure_stays_retryable_then_drops(tmp_path):
+@pytest.mark.parametrize("mode", ["session", "failed"])
+async def test_transfer_acceptance_failure_stays_retryable_then_drops(tmp_path, mode):
+    """A failed acceptance retries through the shared bound, then drops.
+
+    The worker reports the native acceptance erroring as the typed
+    ``failed`` outcome instead of raising, so both the transport-level
+    failure and the typed outcome take the same bounded deferral path;
+    only a sender cancellation is terminal on arrival.
+    """
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
-    session.fail_receive = True
+    if mode == "session":
+        session.fail_receive = True
+    else:
+        session.failed_receive = True
+    await started(adapter, ctx)
+    try:
+        session.incoming(file_item(27))
+        await wait_until(lambda: adapter.inbound_attachment_deferred >= 1)
+        assert ctx.admit_inbound.await_count == 0
+        # The deferral bound eventually exhausts into the descriptor drop.
+        await wait_until(lambda: adapter.inbound_attachment_unavailable >= 1)
+        assert ctx.admit_inbound.await_count == 0
+    finally:
+        await stopped(adapter)
+
+
+async def test_sender_cancellation_drops_the_invitation_immediately(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    session.cancelled_receive = True
     await started(adapter, ctx)
     try:
         session.incoming(file_item(27))
         await wait_until(lambda: adapter.inbound_attachment_unavailable >= 1)
         assert ctx.admit_inbound.await_count == 0
+        # Terminal on arrival: no deferral churn preceded the drop.
+        assert adapter.inbound_attachment_deferred == 0
     finally:
         await stopped(adapter)
 
