@@ -72,7 +72,7 @@ def admitted_event(ctx):
 
 async def test_completed_transfer_admits_verified_plaintext_bytes(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
-    at_rest = str(tmp_path / "state" / "attachments" / "20-7")
+    at_rest = str(tmp_path / "state" / "attachments" / "rcv" / "20-7")
     session.files_by_path[at_rest] = PAYLOAD
     await started(adapter, ctx)
     try:
@@ -184,7 +184,7 @@ async def test_recovered_in_flight_transfer_stays_unsealed_until_completion(
         assert resumed_ctx.admit_inbound.await_count == 0
         assert not resumed.inbox.contains("group:1", 24)
         # The transfer lands live right after recovery and admits.
-        at_rest = str(tmp_path / "state" / "attachments" / "24-7")
+        at_rest = str(tmp_path / "state" / "attachments" / "rcv" / "24-7")
         session.files_by_path[at_rest] = PAYLOAD
         session.incoming(completed_file(24, path=at_rest))
         await wait_until(lambda: resumed_ctx.admit_inbound.await_count == 1)
@@ -201,7 +201,7 @@ async def test_recovered_completed_transfers_admit_bytes(tmp_path):
     await stopped(adapter)
     # A completed transfer discovered after an established checkpoint
     # re-reads its at-rest bytes during recovery replay.
-    at_rest = str(tmp_path / "state" / "attachments" / "25-7")
+    at_rest = str(tmp_path / "state" / "attachments" / "rcv" / "25-7")
     session.files_by_path[at_rest] = PAYLOAD
     session.rows = [completed_file(25, path=at_rest)]
     session.started = False  # a fresh native process
@@ -220,7 +220,7 @@ async def test_read_failure_exhausts_into_fetch_exhausted(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
     seed_transfer(session)
     session.fail_read = True
-    at_rest = tmp_path / "state" / "attachments" / "26-7"
+    at_rest = tmp_path / "state" / "attachments" / "rcv" / "26-7"
     at_rest.parent.mkdir(parents=True, exist_ok=True)
     at_rest.write_bytes(PAYLOAD)
     await started(adapter, ctx)
@@ -244,7 +244,7 @@ async def test_missing_at_rest_source_terminates_permanently(tmp_path):
     try:
         session.incoming_event(
             file_complete_event(
-                31, path=str(tmp_path / "state" / "attachments" / "31-7")
+                31, path=str(tmp_path / "state" / "attachments" / "rcv" / "31-7")
             )
         )
         await wait_until(lambda: ctx.admit_inbound.await_count == 1)
@@ -260,7 +260,7 @@ async def test_missing_at_rest_source_terminates_permanently(tmp_path):
 
 async def test_lying_declared_size_admits_oversized_from_the_capped_read(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
-    at_rest = str(tmp_path / "state" / "attachments" / "32-7")
+    at_rest = str(tmp_path / "state" / "attachments" / "rcv" / "32-7")
     session.files_by_path[at_rest] = b"z" * 2000
     await started(adapter, ctx)
     try:
@@ -278,6 +278,34 @@ async def test_lying_declared_size_admits_oversized_from_the_capped_read(tmp_pat
         await stopped(adapter)
 
 
+async def test_outside_scratch_source_admits_without_deletion(tmp_path):
+    """An at-rest source outside the receive scratch is never deleted.
+
+    Retained history re-reads rows accepted by other means — a profile
+    the operator opened in the official client — and those rows carry
+    whatever at-rest path that client recorded. The admission proceeds
+    (descriptor and bytes are the adapter's business), but the unlink is
+    reserved for sources the adapter's own ``_transfer_destination``
+    created: a Downloads file is someone else's file on disk.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    outside = tmp_path / "downloads" / "report.pdf"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_bytes(PAYLOAD)
+    session.files_by_path[str(outside)] = PAYLOAD
+    await started(adapter, ctx)
+    try:
+        session.incoming_event(file_complete_event(34, path=str(outside)))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        _, _, attachment = admitted_event(ctx)
+        assert attachment is not None and attachment.data == PAYLOAD
+        # The foreign source survives the consumed record.
+        await wait_until(lambda: adapter.inbound_attachment_retained >= 1)
+        assert outside.exists()
+    finally:
+        await stopped(adapter)
+
+
 async def test_lying_encrypted_source_admits_oversized_without_a_read(tmp_path):
     """A completed encrypted source bigger than its declaration never decrypts.
 
@@ -288,7 +316,7 @@ async def test_lying_encrypted_source_admits_oversized_without_a_read(tmp_path):
     verdict consumes the record, and no full plaintext ever allocates.
     """
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
-    at_rest = tmp_path / "state" / "attachments" / "rcv" / "35-7"
+    at_rest = tmp_path / "state" / "attachments" / "rcv" / "rcv" / "35-7"
     at_rest.parent.mkdir(parents=True, exist_ok=True)
     at_rest.write_bytes(b"?" * (4 * 1024))  # plaintext 4080 > cap 1024
     session.files_by_path[str(at_rest)] = b"?" * (4 * 1024)
@@ -327,7 +355,7 @@ async def test_transfer_acceptance_failure_stays_retryable_then_drops(tmp_path):
 async def test_permit_contention_defers_then_exhausts(tmp_path):
     seam = attachment_seam(max_concurrent=1, transfer_timeout_seconds=0.05)
     adapter, session, ctx = make_adapter(tmp_path, seam)
-    at_rest_path = tmp_path / "state" / "attachments" / "28-7"
+    at_rest_path = tmp_path / "state" / "attachments" / "rcv" / "28-7"
     at_rest_path.parent.mkdir(parents=True, exist_ok=True)
     at_rest_path.write_bytes(PAYLOAD)
     at_rest = str(at_rest_path)
@@ -353,7 +381,7 @@ async def test_permit_contention_defers_then_exhausts(tmp_path):
 
 async def test_declared_size_mismatch_flows_to_admission(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
-    at_rest = str(tmp_path / "state" / "attachments" / "29-7")
+    at_rest = str(tmp_path / "state" / "attachments" / "rcv" / "29-7")
     session.files_by_path[at_rest] = b"12345"
     await started(adapter, ctx)
     try:
@@ -368,7 +396,7 @@ async def test_declared_size_mismatch_flows_to_admission(tmp_path):
 
 async def test_policy_disabled_completed_transfer_discards_its_scratch(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, seam=None)
-    at_rest = tmp_path / "state" / "attachments" / "33-7"
+    at_rest = tmp_path / "state" / "attachments" / "rcv" / "33-7"
     at_rest.parent.mkdir(parents=True, exist_ok=True)
     at_rest.write_bytes(PAYLOAD)
     await started(adapter, ctx)

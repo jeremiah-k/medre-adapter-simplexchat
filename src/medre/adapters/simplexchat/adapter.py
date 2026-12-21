@@ -1327,6 +1327,26 @@ class SimplexChatAdapter(AdapterContract):
         rcv, _ = self._attachment_dirs()
         return rcv / f"{item_id}-{file_id}"
 
+    def _owned_receive_source(self, at_rest: Path) -> Path | None:
+        """Keep the discard decision inside the adapter's receive scratch.
+
+        Completed rows arrive with whatever at-rest path the native client
+        recorded, and history replay re-reads rows accepted by other
+        means — a profile the operator opened in the official client, or
+        a receive scratch the configuration no longer names. Only a
+        source inside this adapter's receive scratch was created by
+        ``_transfer_destination``; anything else is disposable scratch to
+        the transfer protocol but someone else's file on disk, so the
+        admission proceeds and the unlink does not.
+        """
+        rcv, _ = self._attachment_dirs()
+        try:
+            owned = at_rest.resolve().is_relative_to(rcv.resolve())
+        except OSError:
+            return None
+        return at_rest if owned else None
+
+
     async def _admit_invitation(
         self,
         info: Mapping[str, Any],
@@ -1448,20 +1468,27 @@ class SimplexChatAdapter(AdapterContract):
             return self._event_with_unavailable(event, "malformed_source"), None, None
         # Every admission below consumes the record, terminal unavailable
         # descriptor included, so the at-rest native copy is scratch from
-        # here on. A missing source has nothing left to discard.
-        at_rest = Path(source_path)
+        # here on. A missing source has nothing left to discard — and a
+        # source outside the adapter's receive scratch was never the
+        # transfer's staged copy, so its record consumes without a
+        # deletion.
+        discard = self._owned_receive_source(Path(source_path))
         if seam is None or not seam.policy.enabled:
             self.inbound_attachment_unavailable += 1
-            return self._event_with_unavailable(event, "policy_disabled"), None, at_rest
+            return (
+                self._event_with_unavailable(event, "policy_disabled"),
+                None,
+                discard,
+            )
         if self.ctx is None or self.ctx.admit_inbound is None:
             self.inbound_attachment_unavailable += 1
-            return self._event_with_unavailable(event, "not_retained"), None, at_rest
+            return self._event_with_unavailable(event, "not_retained"), None, discard
         if provenance == "history":
             self.inbound_attachment_unavailable += 1
             return (
                 self._event_with_unavailable(event, "history_suppressed"),
                 None,
-                at_rest,
+                discard,
             )
         crypto = source.get("cryptoArgs") if isinstance(source, Mapping) else None
         file_key = file_nonce = None
@@ -1473,7 +1500,7 @@ class SimplexChatAdapter(AdapterContract):
         max_bytes = seam.policy.max_attachment_bytes
         if declared_size is not None and declared_size > max_bytes:
             self.inbound_attachment_unavailable += 1
-            return self._event_with_unavailable(event, "oversized"), None, at_rest
+            return self._event_with_unavailable(event, "oversized"), None, discard
         timeout = float(seam.policy.transfer_timeout_seconds)
         _, spill_dir = self._attachment_dirs()
         spill = spill_dir / uuid4().hex
@@ -1510,26 +1537,26 @@ class SimplexChatAdapter(AdapterContract):
                     return (
                         self._event_with_unavailable(event, "oversized"),
                         None,
-                        at_rest,
+                        discard,
                     )
                 data = await asyncio.to_thread(spill.read_bytes)
         except AttachmentTransferPermitTimeoutError as exc:
             return self._defer_or_exhaust(
-                event, holder, provenance, f"permit acquisition: {exc}", at_rest
+                event, holder, provenance, f"permit acquisition: {exc}", discard
             )
         except TimeoutError:
             return self._defer_or_exhaust(
-                event, holder, provenance, "attachment transfer timed out", at_rest
+                event, holder, provenance, "attachment transfer timed out", discard
             )
         except (SessionError, ValueError, OSError) as exc:
             return self._defer_or_exhaust(
-                event, holder, provenance, f"attachment read failed: {exc}", at_rest
+                event, holder, provenance, f"attachment read failed: {exc}", discard
             )
         finally:
             await asyncio.to_thread(spill.unlink, True)
         content = InboundAttachmentContent(data=data, declared_size=declared_size)
         self.inbound_attachment_retained += 1
-        return event, content, Path(source_path)
+        return event, content, discard
 
     def _defer_or_exhaust(
         self,
@@ -1537,8 +1564,8 @@ class SimplexChatAdapter(AdapterContract):
         holder: _EditResolution | None,
         provenance: IngressProvenance,
         detail: str,
-        discard: Path,
-    ) -> tuple[Any, None, Path]:
+        discard: Path | None,
+    ) -> tuple[Any, None, Path | None]:
         """Defer a transient fetch failure, or exhaust into fetch_exhausted.
 
         Recovered rows exhaust immediately: recovery replay is already the
@@ -1547,7 +1574,9 @@ class SimplexChatAdapter(AdapterContract):
         records defer through the shared bounded holder first, and a
         deferral keeps the at-rest copy for the retrying record. An
         exhausted admission consumes the record, so it discards the
-        receive scratch with it.
+        receive scratch with it — unless that scratch is not the
+        adapter's own, in which case ``discard`` is ``None`` and no
+        deletion follows.
         """
         if (
             provenance != "recovered"
