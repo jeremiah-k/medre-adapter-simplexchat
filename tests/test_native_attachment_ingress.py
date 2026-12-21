@@ -306,18 +306,23 @@ async def test_missing_at_rest_source_terminates_permanently(tmp_path):
 async def test_lying_declared_size_admits_oversized_from_the_capped_read(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
     at_rest = str(tmp_path / "state" / "attachments" / "rcv" / "32-7")
+    # Seed the at-rest copy itself: a removal check against a file that
+    # never existed proves nothing.
+    Path(at_rest).parent.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(Path(at_rest).write_bytes, b"z" * 2000)
     session.files_by_path[at_rest] = b"z" * 2000
     await started(adapter, ctx)
     try:
         session.incoming_event(file_complete_event(32, path=at_rest))
+        assert await asyncio.to_thread(Path(at_rest).exists)
         await wait_until(lambda: ctx.admit_inbound.await_count == 1)
         event, _, attachment = admitted_event(ctx)
         assert attachment is None
         descriptor = attachment_descriptor_from_event_payload(event.payload)
         assert descriptor.unavailable_reason == "oversized"
         assert session.read_calls[0]["cap"] == 1024
-        # The oversized admission consumes the record; the never-read
-        # at-rest copy does not outlive it.
+        # The oversized admission consumes the record; the at-rest copy
+        # does not outlive it.
         await wait_until(lambda: not Path(at_rest).exists())
     finally:
         await stopped(adapter)
