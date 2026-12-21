@@ -1,11 +1,13 @@
 import asyncio
 import logging
+from pathlib import Path
 from copy import deepcopy
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from medre.adapters.simplexchat.session import SessionError
 from medre.core.contracts.adapter import AdapterContext
 from medre.core.ingress.content import (
     AttachmentContentUnavailableError,
@@ -461,18 +463,19 @@ class NativeSession:
         if op == "receive_file":
             self.receive_calls.append(args)
             if self.fail_receive:
-                raise RuntimeError("native acceptance failed")
+                raise SessionError("native acceptance failed")
             destination = args["destination"]
             payload = self.pending_files.get(args["file_id"], b"")
+            Path(destination).write_bytes(payload)
             self.files_by_path[str(destination)] = payload
             return {"outcome": "accepted"}
         if op == "read_file":
             self.read_calls.append(args)
             if self.fail_read:
-                raise RuntimeError("native read failed")
+                raise SessionError("native read failed")
             payload = self.files_by_path.get(args["path"])
             if payload is None:
-                raise RuntimeError("missing native file")
+                raise SessionError("missing native file")
             Path(args["spill"]).write_bytes(payload)
             return {"outcome": "verified", "size": len(payload)}
         raise AssertionError(op)
@@ -484,5 +487,7 @@ class NativeSession:
         self.wake.set()
 
     def incoming_event(self, native_event):
-        self.events.append(native_event)
+        # The worker queue stores the extracted AChatItem record, so a
+        # completion event crosses this boundary in the record shape too.
+        self.events.append(native_event["chatItem"])
         self.wake.set()

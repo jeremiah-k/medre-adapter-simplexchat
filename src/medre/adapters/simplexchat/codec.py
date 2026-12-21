@@ -23,14 +23,13 @@ _FILE_CONTENT_KINDS = {
 }
 
 
-def _completed_file(native_file: Any, content_type: Any):
-    """Return a completed received file's identity tuple, or ``None``.
+def _file_identity(native_file: Any, content_type: Any):
+    """Return one received file carrier's identity tuple, or ``None``.
 
-    Only ``rcvComplete`` carriers with usable id, name, declared size and
-    at-rest source decode; invitations, mid-transfer rows and malformed
-    fields never become canonical events. The tuple carries the facts the
-    native projection repeats — no crypto material, which stays in the
-    native row the acquisition step reads.
+    Validates the fields every canonical file event needs — usable id,
+    non-empty name, nonnegative declared size — and resolves the media
+    kind from the carrier's ``msgContent`` type. The transfer status, the
+    at-rest source and the crypto material stay out of identity.
     """
     if not isinstance(native_file, Mapping):
         return None
@@ -43,20 +42,26 @@ def _completed_file(native_file: Any, content_type: Any):
     file_size = native_file.get("fileSize")
     if type(file_size) is not int or file_size < 0:
         return None
+    if not isinstance(content_type, str):
+        content_type = ""
+    kind = _FILE_CONTENT_KINDS.get(content_type, "file")
+    return file_id, file_name, file_size, kind
+
+
+def _completed_transfer(native_file: Mapping[str, Any]) -> tuple[str, str] | None:
+    """Return ``(file_path, status)`` for one completed, readable transfer.
+
+    Only ``rcvComplete`` carriers with a usable at-rest source path
+    qualify; invitations and mid-transfer rows return ``None``.
+    """
     status = native_file.get("fileStatus")
     if not isinstance(status, Mapping) or status.get("type") != "rcvComplete":
         return None
     source = native_file.get("fileSource")
-    if (
-        not isinstance(source, Mapping)
-        or not isinstance(source.get("filePath"), str)
-        or not source["filePath"]
-    ):
+    file_path = source.get("filePath") if isinstance(source, Mapping) else None
+    if not isinstance(file_path, str) or not file_path:
         return None
-    if not isinstance(content_type, str):
-        content_type = ""
-    kind = _FILE_CONTENT_KINDS.get(content_type, "file")
-    return file_id, file_name, file_size, source["filePath"], kind
+    return file_path, status["type"]
 
 
 def _mapping(value: object) -> Mapping[str, Any]:
@@ -224,6 +229,7 @@ class SimplexChatCodec:
         *,
         version: Mapping[str, Any] | None = None,
         created_replay: bool = False,
+        file_only_reason: str | None = None,
     ) -> CanonicalEvent | None:
         if not isinstance(info, Mapping) or not isinstance(item, Mapping):
             return None
@@ -265,16 +271,28 @@ class SimplexChatCodec:
                 # A received file carrier: only a completed transfer with
                 # usable identity decodes, and only as message.file. The
                 # caption is the message text; the descriptor starts in the
-                # declared (retention-pending) form.
-                completed = _completed_file(native_file, message.get("type"))
+                # declared (retention-pending) form. Descriptor-only
+                # admissions name a stable unavailable reason instead and
+                # skip the completion gates — an invitation the runtime
+                # will not fetch still admits honestly.
+                identity = _file_identity(native_file, message.get("type"))
+                if file_only_reason is None:
+                    transfer = _completed_transfer(native_file)
+                    file_path = transfer[0] if transfer is not None else None
+                else:
+                    transfer = None
+                    file_path = None
                 if (
                     content.get("type") != "rcvMsgContent"
-                    or completed is None
+                    or identity is None
+                    or (file_only_reason is None and transfer is None)
                     or meta.get("itemEdited") is not False
                     or meta.get("itemDeleted") is not None
                     or meta.get("itemLive") is True
                 ):
                     return None
+                file_id, file_name, file_size, file_kind = identity
+                completed = (file_id, file_name, file_size, file_path, file_kind)
                 event_kind = "message.file"
             elif (
                 content.get("type") != "rcvMsgContent"
@@ -411,13 +429,18 @@ class SimplexChatCodec:
         elif event_kind == "message.file":
             assert completed is not None
             file_id, file_name, file_size, file_path, file_kind = completed
+            descriptor = AttachmentDescriptor(
+                kind=file_kind,
+                filename=file_name,
+                size_bytes=file_size,
+            )
             payload = {
                 "body": text,
-                "attachment": AttachmentDescriptor(
-                    kind=file_kind,
-                    filename=file_name,
-                    size_bytes=file_size,
-                ).to_declared_payload(),
+                "attachment": (
+                    descriptor.to_declared_payload()
+                    if file_only_reason is None
+                    else descriptor.with_unavailable(file_only_reason).to_payload()
+                ),
             }
         else:
             payload = {"body": text}
@@ -465,13 +488,15 @@ class SimplexChatCodec:
             # Adapter-owned locator facts for the acquisition step. At-rest
             # crypto arguments stay in the native row and never enter the
             # canonical namespace.
-            native["file"] = {
+            projection: dict[str, object] = {
                 "kind": file_kind,
                 "file_id": file_id,
                 "file_name": file_name,
                 "file_size": file_size,
-                "file_path": file_path,
             }
+            if file_path:
+                projection["file_path"] = file_path
+            native["file"] = projection
         return CanonicalEvent(
             event_id=str(
                 uuid5(

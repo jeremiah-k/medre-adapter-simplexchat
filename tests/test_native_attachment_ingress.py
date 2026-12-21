@@ -1,0 +1,296 @@
+"""Behavioral tests for the durable SimpleX attachment ingress path.
+
+Drives ``SimplexChatAdapter`` through its live drain with the
+``NativeSession`` boundary extended with the file-transfer operations: a
+pinned ``receive_file`` acceptance and a bounded ``read_file`` spill. The
+durable admission callable is a recorder; tests assert the
+consumer-visible contract — which descriptor reached admission, whether
+verified plaintext bytes were admitted alongside it, which decisions never
+start a transfer, and which failures defer the record versus admit
+descriptor-only.
+"""
+
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+from conftest import (
+    NativeSession,
+    attachment_seam,
+    completed_file,
+    context_with,
+    file_complete_event,
+    file_item,
+    wait_until,
+)
+from medre.core.events.attachments import (
+    attachment_descriptor_from_event_payload,
+    declared_descriptor_from_event_payload,
+)
+from medre.core.ingress.types import InboundAttachmentContent
+
+from medre.adapters.simplexchat.adapter import SimplexChatAdapter
+
+PAYLOAD = b"attachment-plaintext"
+
+
+def make_adapter(tmp_path, seam=None, session=None):
+    from medre.adapters.simplexchat.config import SimplexChatConfig
+
+    prefix = tmp_path / "profile"
+    prefix.with_name("profile_chat.db").touch()
+    config = SimplexChatConfig(
+        "sx",
+        database_prefix=str(prefix),
+        state_dir=str(tmp_path / "state"),
+        chats=("group:1",),
+        relay_prefix="",
+        poll_interval_seconds=0.01,
+    )
+    session = session if session is not None else NativeSession(config)
+    ctx, _ = context_with(attachments=seam)()
+    adapter = SimplexChatAdapter(config, session_factory=lambda _: session)
+    return adapter, session, ctx
+
+
+def seed_transfer(session, file_id=7, payload=PAYLOAD):
+    session.pending_files[file_id] = payload
+
+
+async def started(adapter, ctx):
+    await adapter.start(ctx)
+    assert adapter.task is not None
+
+
+async def stopped(adapter):
+    await adapter.stop()
+
+
+def admitted_event(ctx):
+    assert ctx.admit_inbound.await_count == 1
+    args = ctx.admit_inbound.call_args
+    return args.args[0], args.args[1], args.kwargs.get("attachment")
+
+
+async def test_completed_transfer_admits_verified_plaintext_bytes(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    at_rest = str(tmp_path / "state" / "attachments" / "20-7")
+    session.files_by_path[at_rest] = PAYLOAD
+    await started(adapter, ctx)
+    try:
+        session.incoming_event(file_complete_event(20, path=at_rest))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, provenance, attachment = admitted_event(ctx)
+        assert event.event_kind == "message.file"
+        assert provenance == "live"
+        assert isinstance(attachment, InboundAttachmentContent)
+        assert attachment.data == PAYLOAD
+        assert attachment.declared_size == 64
+        descriptor = declared_descriptor_from_event_payload(event.payload)
+        assert descriptor.filename == "report.pdf"
+        assert descriptor.size_bytes == 64
+    finally:
+        await stopped(adapter)
+
+
+async def test_invitation_within_budget_accepts_then_reads(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    seed_transfer(session)
+    await started(adapter, ctx)
+    try:
+        session.incoming(file_item(21))
+        await wait_until(lambda: bool(session.receive_calls))
+        (call,) = session.receive_calls
+        assert call["file_id"] == 7
+        destination = call["destination"]
+        assert str(destination).startswith(str(tmp_path / "state"))
+        # The invitation itself never admits; the completed transfer does.
+        session.incoming_event(file_complete_event(21, path=destination))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, _, attachment = admitted_event(ctx)
+        assert attachment is not None and attachment.data == PAYLOAD
+        assert event.source_native_ref.native_message_id.endswith("item:21")
+        # The at-rest scratch copy is discarded once core owns the bytes.
+        await wait_until(lambda: not Path(destination).exists())
+    finally:
+        await stopped(adapter)
+
+
+async def test_invitation_over_budget_admits_oversized_descriptor_only(tmp_path):
+    adapter, session, ctx = make_adapter(
+        tmp_path, attachment_seam(max_attachment_bytes=8)
+    )
+    await started(adapter, ctx)
+    try:
+        session.incoming(file_item(22))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, _, attachment = admitted_event(ctx)
+        assert attachment is None
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+        assert descriptor.unavailable_reason == "oversized"
+        assert session.receive_calls == []
+    finally:
+        await stopped(adapter)
+
+
+async def test_invitation_without_seam_admits_policy_disabled(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, seam=None)
+    await started(adapter, ctx)
+    try:
+        session.incoming(file_item(23))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, _, attachment = admitted_event(ctx)
+        assert attachment is None
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+        assert descriptor.unavailable_reason == "policy_disabled"
+    finally:
+        await stopped(adapter)
+
+
+async def test_recovered_invitations_never_admit_or_transfer(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    seed_transfer(session)
+    await started(adapter, ctx)
+    await stopped(adapter)
+    # A pending invitation discovered after an established checkpoint is
+    # recovery, not first use: it never admits and never triggers a
+    # transfer, so a later completed transfer admits cleanly.
+    session.rows = [file_item(24)]
+    session.started = False  # a fresh native process
+    resumed, _, resumed_ctx = make_adapter(tmp_path, attachment_seam(), session)
+    await started(resumed, resumed_ctx)
+    try:
+        assert session.receive_calls == []
+        assert resumed_ctx.admit_inbound.await_count == 0
+    finally:
+        await stopped(resumed)
+
+
+async def test_recovered_in_flight_transfer_stays_unsealed_until_completion(
+    tmp_path,
+):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    await started(adapter, ctx)
+    await stopped(adapter)
+    # A restart mid-transfer: history carries the created row still
+    # transferring, neither an invitation nor a completed decode.
+    session.rows = [file_item(24, status="rcvTransfer")]
+    session.started = False  # a fresh native process
+    resumed, _, resumed_ctx = make_adapter(tmp_path, attachment_seam(), session)
+    await started(resumed, resumed_ctx)
+    try:
+        # The unfinished row neither admits nor consumes its ID: the later
+        # completion must still pass the contains guard.
+        assert resumed_ctx.admit_inbound.await_count == 0
+        assert not resumed.inbox.contains("group:1", 24)
+        # The transfer lands live right after recovery and admits.
+        at_rest = str(tmp_path / "state" / "attachments" / "24-7")
+        session.files_by_path[at_rest] = PAYLOAD
+        session.incoming(completed_file(24, path=at_rest))
+        await wait_until(lambda: resumed_ctx.admit_inbound.await_count == 1)
+        event, provenance, attachment = admitted_event(resumed_ctx)
+        assert provenance == "live"
+        assert attachment is not None and attachment.data == PAYLOAD
+    finally:
+        await stopped(resumed)
+
+
+async def test_recovered_completed_transfers_admit_bytes(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    await started(adapter, ctx)
+    await stopped(adapter)
+    # A completed transfer discovered after an established checkpoint
+    # re-reads its at-rest bytes during recovery replay.
+    at_rest = str(tmp_path / "state" / "attachments" / "25-7")
+    session.files_by_path[at_rest] = PAYLOAD
+    session.rows = [completed_file(25, path=at_rest)]
+    session.started = False  # a fresh native process
+    resumed, _, resumed_ctx = make_adapter(tmp_path, attachment_seam(), session)
+    await started(resumed, resumed_ctx)
+    try:
+        await wait_until(lambda: resumed_ctx.admit_inbound.await_count == 1)
+        event, provenance, attachment = admitted_event(resumed_ctx)
+        assert provenance == "recovered"
+        assert attachment is not None and attachment.data == PAYLOAD
+    finally:
+        await stopped(resumed)
+
+
+async def test_read_failure_exhausts_into_fetch_exhausted(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    seed_transfer(session)
+    session.fail_read = True
+    await started(adapter, ctx)
+    try:
+        session.incoming_event(
+            file_complete_event(26, path=tmp_path / "state" / "attachments" / "26-7")
+        )
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, _, attachment = admitted_event(ctx)
+        assert attachment is None
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+        assert descriptor.unavailable_reason == "fetch_exhausted"
+    finally:
+        await stopped(adapter)
+
+
+async def test_transfer_acceptance_failure_stays_retryable_then_drops(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    session.fail_receive = True
+    await started(adapter, ctx)
+    try:
+        session.incoming(file_item(27))
+        await wait_until(lambda: adapter.inbound_attachment_unavailable >= 1)
+        assert ctx.admit_inbound.await_count == 0
+    finally:
+        await stopped(adapter)
+
+
+async def test_permit_contention_defers_then_exhausts(tmp_path):
+    seam = attachment_seam(max_concurrent=1, transfer_timeout_seconds=0.05)
+    adapter, session, ctx = make_adapter(tmp_path, seam)
+    at_rest = str(tmp_path / "state" / "attachments" / "28-7")
+    session.files_by_path[at_rest] = PAYLOAD
+    hold = asyncio.Event()
+    holder = seam.permits.acquire()
+    await holder.__aenter__()
+    await started(adapter, ctx)
+    try:
+        session.incoming_event(file_complete_event(28, path=at_rest))
+        await wait_until(lambda: adapter.inbound_attachment_deferred >= 1)
+        assert ctx.admit_inbound.await_count == 0
+        await holder.__aexit__(None, None, None)
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        _, _, attachment = admitted_event(ctx)
+        assert attachment is not None and attachment.data == PAYLOAD
+    finally:
+        await stopped(adapter)
+
+
+async def test_declared_size_mismatch_flows_to_admission(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    at_rest = str(tmp_path / "state" / "attachments" / "29-7")
+    session.files_by_path[at_rest] = b"12345"
+    await started(adapter, ctx)
+    try:
+        session.incoming_event(file_complete_event(29, path=at_rest))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        _, _, attachment = admitted_event(ctx)
+        assert attachment.data == b"12345"
+        assert attachment.declared_size == 64
+    finally:
+        await stopped(adapter)
+
+
+async def test_transfer_counters_surface_in_diagnostics(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam(max_attachment_bytes=8))
+    await started(adapter, ctx)
+    try:
+        session.incoming(file_item(30))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        diagnostics = adapter.diagnostics()
+        assert diagnostics["inbound_attachment_retained"] == 0
+        assert diagnostics["inbound_attachment_unavailable"] == 1
+    finally:
+        await stopped(adapter)

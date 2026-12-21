@@ -223,11 +223,16 @@ async def receive_file(api: Any, *, file_id: int, destination: str) -> dict[str,
         raise ValueError("Invalid native file identity")
     if not isinstance(destination, str) or not os.path.isabs(destination):
         raise ValueError("Invalid native file destination")
-    response = await api.send_chat_cmd(
-        CC.ReceiveFile_cmd_string(
-            {"fileId": file_id, "userApprovedRelays": True, "filePath": destination}
+    try:
+        response = await api.send_chat_cmd(
+            CC.ReceiveFile_cmd_string(
+                {"fileId": file_id, "userApprovedRelays": True, "filePath": destination}
+            )
         )
-    )
+    except Exception:
+        # A rejected acceptance is a typed outcome, never a session-killing
+        # command failure: the owner retries with its own budget.
+        return {"outcome": "failed"}
     if isinstance(response, dict) and response.get("type") == "rcvFileAccepted":
         return {"outcome": "accepted"}
     if (
@@ -260,15 +265,20 @@ async def read_file(
         raise ValueError("Invalid native spill path")
     if (file_key is None) != (file_nonce is None):
         raise ValueError("Invalid native file crypto scope")
-    if file_key is not None:
-        from simplex_chat import core
+    try:
+        if file_key is not None:
+            from simplex_chat import core
 
-        data = await core.chat_read_file(
-            path, {"fileKey": file_key, "fileNonce": file_nonce}
-        )
-    else:
-        data = await asyncio.to_thread(Path(path).read_bytes)
-    await asyncio.to_thread(Path(spill).write_bytes, data)
+            data = await core.chat_read_file(
+                path, {"fileKey": file_key, "fileNonce": file_nonce}
+            )
+        else:
+            data = await asyncio.to_thread(Path(path).read_bytes)
+        await asyncio.to_thread(Path(spill).write_bytes, data)
+    except Exception:
+        # A missing or unreadable at-rest file is a typed outcome the
+        # owner classifies; it must not surface as a failed command.
+        return {"outcome": "failed"}
     return {"outcome": "verified", "size": len(data)}
 
 
