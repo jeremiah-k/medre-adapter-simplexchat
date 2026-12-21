@@ -1829,6 +1829,11 @@ class SimplexChatAdapter(AdapterContract):
         if reply_ref and quoted_item_id is None:
             assert fallback_text is not None
             text, reply_ref, fallback_text = fallback_text, None, None
+        # Set only once the native send trigger is issued: a task cancelled
+        # before that point has put no native command bytes on the wire, so
+        # its unsent reservation releases for a replayable retry instead of
+        # sealing an unknown-acceptance verdict over a send that never left.
+        submitted = False
         try:
             reserved, native_id = self.ledger.reserve(
                 provenance,
@@ -1914,6 +1919,7 @@ class SimplexChatAdapter(AdapterContract):
                     # the start sweep reclaims it only once a native read
                     # proves the sender moved past the source.
                     self.ledger.stage(provenance, str(staging))
+                    submitted = True
                     records = await self.session.call(
                         "send",
                         chat_type=kind,
@@ -1923,6 +1929,7 @@ class SimplexChatAdapter(AdapterContract):
                         file_path=str(staging),
                     )
                 else:
+                    submitted = True
                     records = await self.session.call(
                         "send",
                         chat_type=kind,
@@ -1972,7 +1979,18 @@ class SimplexChatAdapter(AdapterContract):
                     self.outbound_attachment_transfers += 1
                 self.ledger.accepted(provenance, native_id)
         except asyncio.CancelledError:
-            # Cancellation after reserving may have reached the native queue.
+            if submitted:
+                # Cancellation after the trigger may have reached the native
+                # queue: keep the reservation so the retry resolves through
+                # the ledger's uncertain path.
+                raise
+            # Cancellation before the trigger issued no native command bytes
+            # — the quote lookup, the seam load, or the staging write was
+            # still in flight. Release the unsent reservation and reclaim
+            # the staged file exactly as the pre-wire SessionUnavailable arm
+            # does, so the retry replays instead of resolving permanently
+            # uncertain.
+            await self._discard_staged_source(self.ledger.release(provenance))
             raise
         except SessionUnavailable:
             # call() refused before writing to the worker — the quote lookup

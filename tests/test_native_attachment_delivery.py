@@ -260,6 +260,77 @@ async def test_deliver_oversized_belt_keeps_its_reason_and_releases(tmp_path):
         adapter.ledger.close()
 
 
+class GatedContent:
+    """Content access that blocks inside the load until the test releases it."""
+
+    def __init__(self, blob: bytes = b"ABCD") -> None:
+        self.blob = blob
+        self.entered = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def load_for_event(self, event_id, content_ref):
+        self.entered.set()
+        await self.gate.wait()
+        return StoredAttachmentContent(
+            content_ref=content_ref, size_bytes=len(self.blob), data=self.blob
+        )
+
+
+async def test_cancelled_before_the_send_trigger_releases_the_reservation(tmp_path):
+    """Cancellation during seam load/staging stays replayable."""
+    content = GatedContent()
+    adapter, session, ctx = live_adapter(tmp_path, attachment_seam(content=content))
+    try:
+        task = asyncio.create_task(adapter.deliver(media_result()))
+        await asyncio.wait_for(content.entered.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert session.sent == []
+        # The unsubmitted reservation releases cleanly for the retry
+        # instead of stranding it behind a permanently uncertain verdict.
+        reserved, _ = adapter.ledger.reserve(media_provenance(), "group:1", "x")
+        assert reserved
+    finally:
+        adapter.ledger.close()
+
+
+async def test_cancelled_after_the_send_trigger_keeps_the_reservation(tmp_path):
+    """Cancellation after the send trigger stays uncertain."""
+    content = StoredContent()
+    content.retain("evt-file", CONTENT_REF, b"ABCD")
+    adapter, session, ctx = live_adapter(tmp_path, attachment_seam(content=content))
+    original_call = session.call
+    on_wire = asyncio.Event()
+
+    async def gated_call(op, **args):
+        if op == "send":
+            on_wire.set()
+            await asyncio.Event().wait()  # cancelled instead of completing
+        return await original_call(op, **args)
+
+    session.call = gated_call
+    try:
+        task = asyncio.create_task(adapter.deliver(media_result()))
+        await asyncio.wait_for(on_wire.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert session.sent == []
+        # The trigger was issued, so the native queue may hold the send:
+        # the reservation and its staged source stand for the uncertain
+        # path and the start sweep instead of replaying a live send.
+        reserved, native_id = adapter.ledger.reserve(
+            media_provenance(), "group:1", "see attached", content_ref=CONTENT_REF
+        )
+        assert reserved is False and native_id is None
+        ((_, _, _, row_native_id, staged),) = adapter.ledger.staged_handoffs()
+        assert row_native_id is None
+        assert await asyncio.to_thread(os.path.exists, staged)
+    finally:
+        adapter.ledger.close()
+
+
 def resumable(tmp_path, seam, session, config=None):
     """A restart-shaped adapter over the same durable state directory.
 
