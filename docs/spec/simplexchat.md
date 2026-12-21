@@ -31,8 +31,12 @@ names the transfer, admitted with its retained bytes or as an explicit
 unavailable descriptor when policy refuses the fetch. Native sent items,
 unfinished file carriers (invitations and in-flight transfers), controls,
 blocked or locally hidden group members, and partial live messages MUST NOT
-enter the canonical stream. Metadata exports only the versioned public
-projection described by the native namespace schema.
+enter the canonical stream. The invitation exclusion is consumptive rather
+than absolute: a policy-disabled or over-budget invitation admits once as a
+descriptor-only `message.file` event carrying the stable reason
+(`policy_disabled` / `oversized`) and marks the native record processed, so
+the completed transfer behind it never admits a second time. Metadata exports
+only the versioned public projection described by the native namespace schema.
 
 Remote chat-item mutations decode into canonical mutation events beside created
 history. A `chatItemUpdated` row whose `CIMeta.itemEdited` is set decodes as
