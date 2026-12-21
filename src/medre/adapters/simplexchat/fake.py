@@ -62,8 +62,6 @@ class FakeSimplexChatAdapter(SimplexChatAdapter):
         validate_payload(result, self.config)
         if self.state != "healthy":
             raise AdapterSendError("SimpleX fake is not started")
-        self.delivered_payloads.append(result)
-        del self.delivered_payloads[:-1000]
         if "attachment" in result.payload:
             # SDK-free parity for the media contract: the offline lane
             # drives the same seam staging as the real delivery leg — the
@@ -98,6 +96,11 @@ class FakeSimplexChatAdapter(SimplexChatAdapter):
             record["size_bytes"] = stored.size_bytes
             self.delivered_attachments.append(record)
             del self.delivered_attachments[:-1000]
+        # Delivery records only what preparation produced: a policy or
+        # content failure above raises before this point, so a failed or
+        # retried handoff never inflates the delivered diagnostics.
+        self.delivered_payloads.append(result)
+        del self.delivered_payloads[:-1000]
         return AdapterHandoffResult(
             native_message_id=f"fake-simplexchat:{uuid4().hex}",
             native_channel_id=result.target_channel,

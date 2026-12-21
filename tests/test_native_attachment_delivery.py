@@ -632,7 +632,15 @@ async def test_fake_deliver_content_unavailable_fails_permanent():
     fake = await started_fake(seam)
     with pytest.raises(AdapterPermanentError, match="integrity_failed"):
         await fake.deliver(media_result())
+    # The failed handoff never recorded: a retry must not inflate the
+    # delivered diagnostics with deliveries that did not happen.
     assert fake.delivered_attachments == []
+    assert fake.diagnostics()["delivered"] == 0
+    # A subsequent success records exactly once.
+    seam.content.refusals.clear()
+    seam.content.retain("evt-file", CONTENT_REF, b"%PDF-1.4")
+    await fake.deliver(media_result())
+    assert fake.diagnostics()["delivered"] == 1
 
 
 async def test_fake_deliver_permit_contention_is_transient():
