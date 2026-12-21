@@ -244,6 +244,33 @@ async def test_deliver_staging_failure_releases_the_reservation(tmp_path):
         adapter.ledger.close()
 
 
+async def test_deliver_ledger_stage_failure_reclaims_the_source(tmp_path, monkeypatch):
+    """A ledger bind failure leaves no orphan source or reservation.
+
+    The staged file exists before the ledger records it; a failed stage
+    write sent nothing, so the unsent reservation releases, the private
+    staging directory is removed, and the failure stays retryable.
+    """
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    adapter, session, ctx = live_adapter(tmp_path, seam)
+
+    def fail_stage(provenance, staged_path):
+        raise OSError("ledger unavailable")
+
+    monkeypatch.setattr(adapter.ledger, "stage", fail_stage)
+    try:
+        with pytest.raises(AdapterSendError, match="attachment staging failed"):
+            await adapter.deliver(media_result())
+        assert session.sent == []
+        assert adapter.ledger.staged_handoffs() == []
+        snd = tmp_path / "state" / "attachments" / "snd"
+        assert not snd.exists() or not any(snd.iterdir())
+        reserved, _ = adapter.ledger.reserve(media_provenance(), "group:1", "x")
+        assert reserved
+    finally:
+        adapter.ledger.close()
+
+
 async def test_deliver_oversized_belt_keeps_its_reason_and_releases(tmp_path):
     seam = attachment_seam(
         content=stored_content_stub(b"ABCDEF"), max_attachment_bytes=4

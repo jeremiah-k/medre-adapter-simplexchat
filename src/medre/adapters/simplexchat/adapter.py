@@ -2082,7 +2082,19 @@ class SimplexChatAdapter(AdapterContract):
                     # ``prepareFile``), so the file outlives the handoff and
                     # the start sweep reclaims it only once a native read
                     # proves the sender moved past the source.
-                    self.ledger.stage(provenance, str(staging))
+                    try:
+                        self.ledger.stage(provenance, str(staging))
+                    except Exception as exc:
+                        # Binding the staged path failed before any native
+                        # command bytes: release the reservation and reclaim
+                        # the unowned source so a retry starts clean.
+                        try:
+                            self.ledger.release(provenance)
+                        finally:
+                            await self._discard_staged_source(str(staging))
+                        raise AdapterSendError(
+                            f"attachment staging failed: {exc}", transient=True
+                        ) from None
                     submitted = True
                     records = await self.session.call(
                         "send",
