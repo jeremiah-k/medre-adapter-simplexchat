@@ -253,8 +253,15 @@ async def _release_after_native_read(
     the read task, then holds the permit until the session's late awaits
     retire — every retired contained read's reply has landed or been
     lost — or until the worker is confirmed gone, whichever comes first.
-    The worker-side read deadline bounds the wait, and the concurrency
-    cap therefore keeps counting a read that is still executing.
+    The wait is bounded two ways: the worker-side read deadline bounds a
+    healthy worker's reply, and a worker whose late await never retires
+    trips the drain's late-reply grace (`_late_reply_grace_seconds`,
+    `_LATE_REPLY_GRACE_TIMEOUTS * command_timeout + transfer_timeout`),
+    whose stuck-read path stops the session — `SimplexChatSession.stop`
+    marks the session failed and terminates the process — which breaks
+    this loop and releases the permit. The concurrency cap therefore
+    keeps counting a read that is still executing without ever holding
+    one indefinitely.
     """
     try:
         await read_task
