@@ -233,7 +233,7 @@ async def test_read_failure_exhausts_into_fetch_exhausted(tmp_path):
         assert descriptor.unavailable_reason == "fetch_exhausted"
         # The exhausted admission consumes the record, so the at-rest
         # receive scratch dies with it instead of leaking.
-        assert not at_rest.exists()
+        await wait_until(lambda: not at_rest.exists())
     finally:
         await stopped(adapter)
 
@@ -273,7 +273,7 @@ async def test_lying_declared_size_admits_oversized_from_the_capped_read(tmp_pat
         assert session.read_calls[0]["cap"] == 1024
         # The oversized admission consumes the record; the never-read
         # at-rest copy does not outlive it.
-        assert not Path(at_rest).exists()
+        await wait_until(lambda: not Path(at_rest).exists())
     finally:
         await stopped(adapter)
 
@@ -312,7 +312,7 @@ async def test_permit_contention_defers_then_exhausts(tmp_path):
         _, _, attachment = admitted_event(ctx)
         assert attachment is not None and attachment.data == PAYLOAD
         # The retained admission consumed the record; scratch dies with it.
-        assert not at_rest_path.exists()
+        await wait_until(lambda: not at_rest_path.exists())
     finally:
         await stopped(adapter)
 
@@ -347,7 +347,7 @@ async def test_policy_disabled_completed_transfer_discards_its_scratch(tmp_path)
         assert descriptor.unavailable_reason == "policy_disabled"
         # The descriptor-only admission consumes the record; the at-rest
         # copy the runtime will never read does not outlive it.
-        assert not at_rest.exists()
+        await wait_until(lambda: not at_rest.exists())
     finally:
         await stopped(adapter)
 

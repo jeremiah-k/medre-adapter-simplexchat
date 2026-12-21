@@ -244,6 +244,12 @@ async def receive_file(api: Any, *, file_id: int, destination: str) -> dict[str,
     return {"outcome": "failed"}
 
 
+def _read_capped(path: str, size: int) -> bytes:
+    """Read at most *size* bytes from one plain at-rest source."""
+    with open(path, "rb") as file:
+        return file.read(size)
+
+
 async def read_file(
     api: Any,
     *,
@@ -277,7 +283,7 @@ async def read_file(
         raise ValueError("Invalid native file crypto scope")
     if type(cap) is not int or cap <= 0:
         raise ValueError("Invalid native file read cap")
-    if not os.path.exists(path):
+    if not await asyncio.to_thread(os.path.exists, path):
         # A gone-at-rest source is a typed verdict, not a read failure:
         # the owner terminates it permanently instead of spending the
         # bounded retry budget on a file that will not return.
@@ -291,8 +297,7 @@ async def read_file(
             )
             data = data[: cap + 1]
         else:
-            with open(path, "rb") as file:
-                data = file.read(cap + 1)
+            data = await asyncio.to_thread(_read_capped, path, cap + 1)
         await asyncio.to_thread(Path(spill).write_bytes, data)
     except FileNotFoundError:
         # The source vanished between the existence check and the read.
