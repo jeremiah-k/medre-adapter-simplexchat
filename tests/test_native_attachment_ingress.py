@@ -492,6 +492,36 @@ async def test_abandoned_read_reclaims_a_late_spill(tmp_path):
         await stopped(adapter)
 
 
+async def test_spill_reclaim_reports_the_paths_it_could_not_remove(
+    tmp_path, monkeypatch
+):
+    """Failed reclamation stays reported instead of dropped.
+
+    One unremovable path must not stop event draining, so per-entry
+    failures stay local: the reclaim pass returns the paths it could not
+    remove and the cycle keeps them tracked for its next pass instead of
+    clearing the tracking set.
+    """
+    adapter, _, _ = make_adapter(tmp_path, attachment_seam())
+    removable = tmp_path / "spill-a"
+    stubborn = tmp_path / "spill-b"
+    removable.write_bytes(b"x")
+    stubborn.write_bytes(b"x")
+    real_unlink = Path.unlink
+
+    def refuse_one(self, missing_ok=False):
+        if self == stubborn:
+            raise OSError(30, "read-only file system")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refuse_one)
+    adapter._spill_reclaims = {str(removable), str(stubborn)}
+    failed = await asyncio.to_thread(adapter._unlink_spills)
+    assert failed == {str(stubborn)}
+    assert not await asyncio.to_thread(removable.exists)
+    assert await asyncio.to_thread(stubborn.exists)
+
+
 async def test_hidden_member_invitation_never_requests_the_transfer(tmp_path):
     """A member this profile does not render can never admit the completed
     transfer: the invitation must not create receive scratch its completion

@@ -1377,19 +1377,23 @@ class SimplexChatAdapter(AdapterContract):
             return None
         return at_rest if owned else None
 
-    def _unlink_spills(self) -> None:
+    def _unlink_spills(self) -> set[str]:
         """Best-effort reclamation of spills a late worker write may create.
 
         Each path was already unlinked by the caller's own cleanup; this
         pass catches the write that landed afterwards. One unremovable
         path must not stop event draining, so per-entry failures stay
-        local.
+        local: the paths that could not be removed are returned and the
+        tracking set keeps them for the next pass instead of dropping
+        them.
         """
+        failed: set[str] = set()
         for spill in sorted(self._spill_reclaims):
             try:
                 Path(spill).unlink(True)
             except OSError:
-                pass
+                failed.add(spill)
+        return failed
 
     async def _admit_invitation(
         self,
@@ -1813,12 +1817,15 @@ class SimplexChatAdapter(AdapterContract):
                 # after this caller's own unlink: re-reclaim every cycle
                 # until the session's late awaits retire. The worker
                 # writes its spill before replying, so an unretired late
-                # read is a spill this pass could race: the final pass
-                # runs only once no late read remains, and tracking
-                # clears only behind that pass.
+                # read is a spill this pass could race — a pass that runs
+                # while one remains keeps every tracked path, since the
+                # unlink of an absent file proves nothing about a write
+                # that may still land. The final pass runs only once no
+                # late read remains, and tracking narrows to its failures
+                # only behind that pass: an unremovable path stays
+                # tracked for the next pass.
                 if not session.late_awaits:
-                    await asyncio.to_thread(self._unlink_spills)
-                    self._spill_reclaims.clear()
+                    self._spill_reclaims = await asyncio.to_thread(self._unlink_spills)
                 else:
                     await asyncio.to_thread(self._unlink_spills)
             try:
@@ -1837,10 +1844,12 @@ class SimplexChatAdapter(AdapterContract):
                     # remains, and the worker writes its spill before
                     # replying: every spill a retired contained read
                     # could write has landed by now, so the final unlink
-                    # pass runs before the tracking set it feeds clears.
+                    # pass runs here and the tracking set it feeds narrows
+                    # to the paths that failed removal.
                     if not session.late_awaits and self._spill_reclaims:
-                        await asyncio.to_thread(self._unlink_spills)
-                        self._spill_reclaims.clear()
+                        self._spill_reclaims = await asyncio.to_thread(
+                            self._unlink_spills
+                        )
                     # Every record carries its own resolution holder, so a
                     # retried record reuses its resolved edit while later
                     # edits resolve as separate revisions.
@@ -2398,8 +2407,20 @@ class SimplexChatAdapter(AdapterContract):
                     released = self._staged_path_released(page, staged)
                 if released:
                     await asyncio.to_thread(shutil.rmtree, Path(staged).parent, True)
-                    self.ledger.clear_stage(outbox, attempt)
-                    self.outbound_staged_swept += 1
+                    if not Path(staged).parent.exists():
+                        self.ledger.clear_stage(outbox, attempt)
+                        self.outbound_staged_swept += 1
+                    elif self.ctx is not None:
+                        # An incomplete removal leaves a live source behind
+                        # while the row still names it: clearing the row
+                        # would orphan the directory, since no later sweep
+                        # looks at a row the ledger dropped.
+                        self.ctx.logger.warning(
+                            "simplexchat kept the staged source of %s attempt %s: "
+                            "its removal did not finish",
+                            outbox,
+                            attempt,
+                        )
             except SessionUnavailable:
                 break
             except (SessionError, ValueError, OSError) as exc:

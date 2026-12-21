@@ -574,6 +574,54 @@ async def test_start_sweep_releases_staged_source_past_its_native_boundary(
         await resumed.stop()
 
 
+async def test_start_sweep_keeps_a_row_rmtree_could_not_finish(tmp_path, monkeypatch):
+    """A stage row survives a sweep whose directory removal did not finish.
+
+    ``rmtree`` runs with ``ignore_errors`` and can leave the staged
+    directory behind — a file still held open, a lost race with a late
+    write — while the ledger row still names that live source. Clearing
+    the row anyway would orphan the directory, since no later sweep looks
+    at a row the ledger dropped. A pass whose removal left the parent in
+    place logs and keeps the row for the next sweep.
+    """
+    import shutil
+
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    session = NativeSession(
+        SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    )
+    adapter, ctx = resumable(tmp_path, seam, session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(media_result())
+        (call,) = session.sent_files
+        staging = Path(call["file_path"])
+    finally:
+        await adapter.stop()
+    session.rows = [sent_item(100, status="sndComplete")]
+    session.started = False  # a fresh native process
+    real_rmtree = shutil.rmtree
+    sweep_root = staging.parent
+
+    def skip_staged_directory(path, ignore_errors=False):
+        if str(path) == str(sweep_root):
+            return  # the removal never completes: the directory survives
+        return real_rmtree(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(shutil, "rmtree", skip_staged_directory)
+    resumed, resumed_ctx = resumable(tmp_path, seam, session)
+    await resumed.start(resumed_ctx)
+    try:
+        assert await asyncio.to_thread(os.path.exists, staging)
+        outbox, attempt, _request, _native_id, staged = (
+            resumed.ledger.staged_handoffs()[0]
+        )
+        assert staged == str(staging)
+        assert resumed.outbound_staged_swept == 0
+    finally:
+        await resumed.stop()
+
+
 async def test_start_sweep_keeps_a_source_still_at_snd_stored(tmp_path):
     seam = attachment_seam(content=stored_content_stub(b"ABCD"))
     session = NativeSession(
