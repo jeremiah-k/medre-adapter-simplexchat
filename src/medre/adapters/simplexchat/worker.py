@@ -323,13 +323,20 @@ async def read_file(
             data = data[: cap + 1]
         else:
             data = await asyncio.to_thread(_read_capped, path, cap + 1)
-        await asyncio.to_thread(Path(spill).write_bytes, data)
     except FileNotFoundError:
         # The source vanished between the existence check and the read.
         return {"outcome": "missing"}
     except Exception:
         # An unreadable at-rest file is a typed outcome the owner
         # classifies; it must not surface as a failed command.
+        return {"outcome": "failed"}
+    try:
+        await asyncio.to_thread(Path(spill).write_bytes, data)
+    except Exception:
+        # A spill write failure — a lost scratch parent, a full disk —
+        # says nothing about the source, which the read above proved
+        # present: ``failed`` keeps the owner's retry alive instead of
+        # terminating the record permanently as a missing source.
         return {"outcome": "failed"}
     return {"outcome": "verified", "size": len(data)}
 

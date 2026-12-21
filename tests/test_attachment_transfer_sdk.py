@@ -76,6 +76,28 @@ async def test_read_file_reads_plain_files_to_the_spill_path(tmp_path: Path):
     assert spill.read_bytes() == b"plain-bytes"
 
 
+async def test_read_file_reports_a_lost_spill_parent_as_failed(tmp_path: Path):
+    """A spill write failure never passes for a missing source.
+
+    The spill parent vanishing fails the write after the source read
+    succeeded: ``failed`` keeps the owner's retry alive, while ``missing``
+    would terminate the record permanently for a source that still exists.
+    """
+    from medre.adapters.simplexchat.worker import read_file
+
+    source = tmp_path / "native.bin"
+    source.write_bytes(b"plain-bytes")
+    result = await read_file(
+        FakeApi(),
+        path=str(source),
+        spill=str(tmp_path / "absent" / "spill.bin"),
+        file_key=None,
+        file_nonce=None,
+        cap=1024,
+    )
+    assert result == {"outcome": "failed"}
+
+
 async def test_read_file_caps_the_plain_read_one_byte_past_the_cap(tmp_path: Path):
     from medre.adapters.simplexchat.worker import read_file
 
