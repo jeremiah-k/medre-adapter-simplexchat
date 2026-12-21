@@ -339,6 +339,37 @@ async def test_cancelled_queued_send_releases_the_reservation(tmp_path):
         assert not snd.exists() or not any(snd.iterdir())
     finally:
         adapter.ledger.close()
+
+
+async def test_cancelled_staging_leaves_no_orphan_directory(tmp_path, monkeypatch):
+    """Cancellation cannot strand an untracked staging directory.
+
+    Cancelling a ``to_thread`` operation does not stop its thread: the
+    cleanup must wait for every started filesystem operation, or the
+    ``mkdir`` landing behind the removal leaves a directory no ledger
+    entry names and no staged-send sweep would ever reclaim.
+    """
+    adapter, session, ctx = live_adapter(tmp_path)
+    real_to_thread = asyncio.to_thread
+
+    async def slow_mkdir(func, *args):
+        if getattr(func, "__name__", "") == "mkdir":
+            await asyncio.sleep(0.05)
+        return await real_to_thread(func, *args)
+
+    monkeypatch.setattr(asyncio, "to_thread", slow_mkdir)
+    try:
+        task = asyncio.create_task(adapter._stage_attachment(b"ABCD", "report.pdf"))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        snd = tmp_path / "state" / "attachments" / "snd"
+        assert not snd.exists() or not any(snd.iterdir())
+    finally:
+        adapter.ledger.close()
+
+
 async def test_cancelled_after_the_send_trigger_keeps_the_reservation(tmp_path):
     """Cancellation after the send trigger stays uncertain."""
     content = StoredContent()
