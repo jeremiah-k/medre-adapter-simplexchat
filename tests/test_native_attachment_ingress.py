@@ -399,14 +399,12 @@ async def test_deferred_read_refuses_the_poll_without_stopping_the_owner(tmp_pat
     await started(adapter, ctx)
     try:
         session.late_awaits.add("0" * 32)
-        session.refuse_events = True
         session.incoming_event(file_complete_event(36, path=at_rest))
+        await asyncio.wait_for(session.late_poll_refused.wait(), 1)
         await wait_until(lambda: adapter.state == "degraded")
-        await asyncio.sleep(0.05)
         assert not session.closed  # the owner survived the refused polls
         # The late reply retires the read; the queued record admits.
         session.late_awaits.clear()
-        session.refuse_events = False
         await wait_until(lambda: ctx.admit_inbound.await_count == 1)
         _, _, attachment = admitted_event(ctx)
         assert attachment is not None and attachment.data == PAYLOAD
@@ -419,9 +417,9 @@ async def test_abandoned_read_reclaims_a_late_spill(tmp_path):
 
     The caller unlinks the spill path when the contained read fails, but
     the worker may still be inside the read and writes the spill before
-    its late reply. The drain re-reclaims abandoned spill paths each
-    cycle until the session's late awaits retire, so the bytes never
-    outlive the record that owned them.
+    its late reply. The drain keeps the abandoned path tracked through
+    the refused poll, then reclaims the late write once the reply retires
+    the read — before the retried record admits.
     """
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
     session.fail_read_with_late_spill = True
@@ -431,16 +429,33 @@ async def test_abandoned_read_reclaims_a_late_spill(tmp_path):
         at_rest.parent.mkdir(parents=True, exist_ok=True)
         at_rest.write_bytes(PAYLOAD)
         session.files_by_path[str(at_rest)] = PAYLOAD
+        admitted = asyncio.Event()
+
+        async def admit(*args, **kwargs):
+            admitted.set()
+
+        ctx.admit_inbound.side_effect = admit
         session.incoming_event(file_complete_event(37, path=str(at_rest)))
-        await wait_until(lambda: adapter.inbound_attachment_deferred >= 1)
-        # The abandoned read's late write lands, then the drain's
-        # reclamation pass removes it once the read retires.
-        await wait_until(
-            lambda: session.late_spill_writes
-            and all(not Path(spill).exists() for spill in session.late_spill_writes)
-        )
+        await asyncio.wait_for(session.late_spill_started.wait(), 1)
+        await asyncio.wait_for(session.late_poll_refused.wait(), 1)
+        await wait_until(lambda: adapter.state == "degraded")
+        (spill,) = session.late_spill_targets
+        # The caller's own cleanup ran, the drain has kept the path
+        # tracked through a refused poll, and the worker's late write is
+        # still parked behind the release barrier.
+        assert not await asyncio.to_thread(Path(spill).exists)
+        assert session.late_awaits
+        session.late_spill_release.set()
+        await asyncio.wait_for(session.late_spill_written.wait(), 1)
+        # The retired late write is reclaimed, then the retried record
+        # reads and admits its verified bytes.
+        await asyncio.wait_for(admitted.wait(), 1)
+        assert session.late_spill_writes == [spill]
+        assert not await asyncio.to_thread(Path(spill).exists)
         spill_dir = tmp_path / "state" / "attachments" / "spill"
-        assert not any(spill_dir.iterdir())
+        assert not await asyncio.to_thread(lambda: any(spill_dir.iterdir()))
+        _, _, attachment = admitted_event(ctx)
+        assert attachment is not None and attachment.data == PAYLOAD
     finally:
         await stopped(adapter)
 

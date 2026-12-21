@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 from medre.core.contracts.adapter import AdapterContext
@@ -364,9 +365,16 @@ class NativeSession:
         self.fail_read = False
         # A contained read that errors while its worker keeps running:
         # the spill write lands after the caller's own cleanup, which is
-        # exactly the abandoned-read lifecycle the drain reclaims.
+        # exactly the abandoned-read lifecycle the drain reclaims. The
+        # test releases the worker's spill through an event barrier; the
+        # late write retires its own command id before the reply is treated
+        # as observed.
         self.fail_read_with_late_spill = False
+        self.late_spill_targets: list[str] = []
         self.late_spill_writes: list[str] = []
+        self.late_spill_started = asyncio.Event()
+        self.late_spill_release = asyncio.Event()
+        self.late_spill_written = asyncio.Event()
         self.receive_calls = []
         self.read_calls = []
         # The session surface the drain loop consults around refusals:
@@ -375,9 +383,9 @@ class NativeSession:
         self.failed = False
         self.process = SimpleNamespace(returncode=None)
         self.late_awaits: set[str] = set()
-        # When set, the events poll refuses pre-wire like a session with a
-        # late contained read outstanding.
-        self.refuse_events = False
+        # Set when a non-contained call is refused while a late reply stays
+        # possible, like the real session's pre-wire refusal.
+        self.late_poll_refused = asyncio.Event()
         # A hard-deleted history row: the store stops returning it, and a
         # `before` pagination anchor naming it fails with the store's
         # chatItemNotFound. The count is the number of successful anchor
@@ -390,8 +398,16 @@ class NativeSession:
     async def stop(self):
         self.closed = True
 
-    async def call(self, op, **args):
+    async def call(self, op, *, contained_deadline=False, **args):
         self.calls.append((op, args))
+        if self.late_awaits and not contained_deadline:
+            # Mirror the real session: a retired contained command's late
+            # reply still owns the worker's serial loop, so non-contained
+            # work refuses before writing anything.
+            self.late_poll_refused.set()
+            raise SessionUnavailable(
+                "SimpleX session awaits a contained command's late reply"
+            )
         if op == "start":
             self.started = True
             return True
@@ -403,12 +419,6 @@ class NativeSession:
             ), "History recovery must finish before reception starts"
             return await self.history_page(args)
         if op == "events":
-            if self.refuse_events:
-                # The real session refuses non-contained polls pre-wire
-                # while a contained read's late reply is outstanding.
-                raise SessionUnavailable(
-                    "SimpleX session awaits a contained command's late reply"
-                )
             result, self.events = self.events, []
             return result
         if op == "file_status":
@@ -512,18 +522,25 @@ class NativeSession:
                 raise SessionError("native read failed")
             if self.fail_read_with_late_spill:
                 # The real session keeps the retired id in ``late_awaits``
-                # until the reply lands; the late write precedes that
-                # reply, exactly as the worker's serial loop produces it.
-                command = "f" * 32
+                # until the reply lands; the worker writes its spill before
+                # that late reply. The test double blocks on an explicit
+                # release barrier, so the spill cannot race the drain's
+                # cleanup or multiply through retry attempts.
+                self.fail_read_with_late_spill = False
+                command = uuid4().hex
+                spill = args["spill"]
                 self.late_awaits.add(command)
-                loop = asyncio.get_running_loop()
+                self.late_spill_targets.append(spill)
+                self.late_spill_started.set()
 
-                def late_write() -> None:
-                    self.late_spill_writes.append(args["spill"])
-                    Path(args["spill"]).write_bytes(b"late-spill")
+                async def late_worker_spill() -> None:
+                    await self.late_spill_release.wait()
+                    await asyncio.to_thread(Path(spill).write_bytes, b"late-spill")
+                    self.late_spill_writes.append(spill)
                     self.late_awaits.discard(command)
+                    self.late_spill_written.set()
 
-                loop.call_later(0.05, late_write)
+                asyncio.create_task(late_worker_spill())
                 raise SessionError("native read failed")
             payload = self.files_by_path.get(args["path"])
             if payload is None:
