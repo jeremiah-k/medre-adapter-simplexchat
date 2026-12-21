@@ -16,7 +16,9 @@ import pytest
 from conftest import (
     NOW,
     NativeSession,
+    StoredContent,
     attachment_seam,
+    context_with,
     item,
     stored_content_stub,
 )
@@ -25,6 +27,7 @@ from medre.core.events.attachments import ATTACHMENT_PAYLOAD_KEY
 from medre.core.events.canonical import CanonicalEvent
 from medre.core.events.delivery import DeliveryAttemptProvenance
 from medre.core.events.metadata import EventMetadata
+from medre.core.ingress.content import StoredAttachmentContent
 from medre.core.rendering.renderer import RenderingContext, RenderingResult
 
 from medre.adapters.simplexchat.adapter import SimplexChatAdapter, validate_payload
@@ -423,14 +426,58 @@ async def test_deliver_permit_contention_is_transient(tmp_path):
     adapter.ledger.close()
 
 
-async def test_fake_deliver_records_the_media_contract():
+async def started_fake(seam):
+    """A healthy fake whose context carries the seam under test."""
     config = SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
     fake = FakeSimplexChatAdapter("sx", config)
-    fake.state = "healthy"
-    await fake.deliver(media_result())
+    ctx, _ = context_with(attachments=seam)()
+    await fake.start(ctx)
+    return fake
+
+
+async def test_fake_deliver_drives_the_seam_and_records_the_media_contract():
+    seam = attachment_seam()
+    seam.content.retain("evt-file", CONTENT_REF, b"%PDF-1.4")
+    fake = await started_fake(seam)
+    try:
+        await fake.deliver(media_result())
+    finally:
+        await fake.stop()
     (record,) = fake.delivered_attachments
     assert record["content_ref"] == CONTENT_REF
     assert record["filename"] == "report.pdf"
+    # The record carries the measured retained size the seam loaded, not
+    # the sender-declared size the descriptor advertised.
+    assert record["size_bytes"] == len(b"%PDF-1.4")
+
+
+async def test_fake_deliver_content_unavailable_fails_permanent():
+    seam = attachment_seam()
+    seam.content.refuse(CONTENT_REF, "integrity_failed")
+    fake = await started_fake(seam)
+    with pytest.raises(AdapterPermanentError, match="integrity_failed"):
+        await fake.deliver(media_result())
+    assert fake.delivered_attachments == []
+
+
+async def test_fake_deliver_permit_contention_is_transient():
+    seam = attachment_seam(max_concurrent=1, transfer_timeout_seconds=0.05)
+    holder = seam.permits.acquire()
+    await holder.__aenter__()
+    fake = await started_fake(seam)
+    try:
+        with pytest.raises(AdapterSendError):
+            await fake.deliver(media_result())
+    finally:
+        await holder.__aexit__(None, None, None)
+    assert fake.delivered_attachments == []
+
+
+async def test_fake_deliver_requires_the_runtime_policy():
+    fake = await started_fake(None)
+    with pytest.raises(AdapterPermanentError, match="policy_disabled"):
+        await fake.deliver(media_result())
+    assert fake.delivered_attachments == []
 
 
 async def test_fake_deliver_refuses_unavailable_media():
