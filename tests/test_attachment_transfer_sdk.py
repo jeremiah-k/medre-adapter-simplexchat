@@ -226,6 +226,35 @@ async def test_read_file_reports_gone_sources_as_missing(tmp_path: Path, monkeyp
     ) == {"outcome": "missing"}
 
 
+async def test_read_file_reports_an_unreadable_source_as_failed(tmp_path: Path):
+    """An unreadable source fails instead of reporting a typed missing.
+
+    A source inside a directory without search permission still exists:
+    the read itself fails with EACCES, which is the owner's transient
+    ``failed`` classification — only a read that proves the source absent
+    reports the terminal ``missing`` verdict.
+    """
+    from medre.adapters.simplexchat.worker import read_file
+
+    parent = tmp_path / "sealed"
+    parent.mkdir()
+    source = parent / "native.bin"
+    source.write_bytes(b"plain-bytes")
+    parent.chmod(0o000)
+    try:
+        result = await read_file(
+            FakeApi(),
+            path=str(source),
+            spill=str(tmp_path / "spill.bin"),
+            file_key=None,
+            file_nonce=None,
+            cap=1024,
+        )
+    finally:
+        parent.chmod(0o755)
+    assert result == {"outcome": "failed"}
+
+
 async def test_read_file_decrypts_at_rest_sources_through_the_sdk(
     tmp_path: Path, monkeypatch
 ):

@@ -294,11 +294,6 @@ async def read_file(
         raise ValueError("Invalid native file crypto scope")
     if type(cap) is not int or cap <= 0:
         raise ValueError("Invalid native file read cap")
-    if not await asyncio.to_thread(os.path.exists, path):
-        # A gone-at-rest source is a typed verdict, not a read failure:
-        # the owner terminates it permanently instead of spending the
-        # bounded retry budget on a file that will not return.
-        return {"outcome": "missing"}
     try:
         if file_key is not None:
             # The SDK helper decrypts whole — the pinned ``chatReadFile``
@@ -324,7 +319,11 @@ async def read_file(
         else:
             data = await asyncio.to_thread(_read_capped, path, cap + 1)
     except FileNotFoundError:
-        # The source vanished between the existence check and the read.
+        # A gone-at-rest source is a typed verdict, not a read failure:
+        # the owner terminates it permanently instead of spending the
+        # bounded retry budget on a file that will not return. A source
+        # present but unreadable fails the read instead — EACCES and its
+        # kin are the owner's transient ``failed`` classification.
         return {"outcome": "missing"}
     except Exception:
         # An unreadable at-rest file is a typed outcome the owner

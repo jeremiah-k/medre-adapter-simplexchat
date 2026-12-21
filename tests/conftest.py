@@ -545,7 +545,8 @@ class NativeSession:
             payload = self.files_by_path.get(args["path"])
             if payload is None:
                 # The worker's typed gone-at-rest verdict mirrors its
-                # existence check over the native file registry.
+                # read-time FileNotFoundError over the native file
+                # registry.
                 return {"outcome": "missing"}
             if args.get("file_key") is not None:
                 # The worker measures an encrypted source before the
