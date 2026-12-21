@@ -324,14 +324,23 @@ def _write_durable(path: Path, data: bytes) -> None:
     path and reads the file from its background transfer worker, and an
     accepted handoff bars resubmission, so the staged bytes must survive
     a host crash the same way the accepted native state does. The file's
-    contents and the entries that name it are synchronized before the
-    path is recorded or handed to the native send.
+    contents and every directory entry that names them — the private
+    staging directory, its `snd` parent, the `attachments` parent the
+    first send creates, and the state directory rooting the tree — are
+    synchronized before the path is recorded or handed to the native
+    send; skipping a created level leaves the subtree reachable only
+    through an unsynced entry.
     """
     with open(path, "wb") as file:
         file.write(data)
         file.flush()
         os.fsync(file.fileno())
-    for directory in (path.parent, path.parent.parent):
+    for directory in (
+        path.parent,
+        path.parent.parent,
+        path.parent.parent.parent,
+        path.parent.parent.parent.parent,
+    ):
         descriptor = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(descriptor)

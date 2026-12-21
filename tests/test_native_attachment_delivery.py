@@ -139,21 +139,28 @@ async def test_staging_synchronizes_bytes_and_directory_entries(tmp_path, monkey
         relay_prefix="",
     )
     adapter = SimplexChatAdapter(config)
-    synced: list[int] = []
-    real_fsync = os.fsync
+    synced: list[str] = []
+    real_open = os.open
 
-    def recording_fsync(fd):
-        synced.append(fd)
-        return real_fsync(fd)
+    def recording_open(path, *args, **kwargs):
+        synced.append(os.fspath(path))
+        return real_open(path, *args, **kwargs)
 
-    monkeypatch.setattr("medre.adapters.simplexchat.adapter.os.fsync", recording_fsync)
+    monkeypatch.setattr("medre.adapters.simplexchat.adapter.os.open", recording_open)
     staged = await adapter._stage_attachment(b"staged-bytes", "report.bin")
     monkeypatch.undo()
     assert staged.name == "report.bin"
     assert staged.read_bytes() == b"staged-bytes"
-    # The file plus the private staging directory and its snd parent that
-    # carry the new entries were each synchronized.
-    assert len(synced) >= 3
+    # Exactly the created entry chain is directory-fsynced, in order from
+    # the staged file outward: its private staging directory, the snd
+    # parent, the attachments parent the first send creates, and the
+    # state directory rooting the tree — not some other target set.
+    assert synced == [
+        str(staged.parent),
+        str(staged.parent.parent),
+        str(staged.parent.parent.parent),
+        str(config.state_dir),
+    ]
 
 
 def test_staged_basename_is_bounded_by_encoded_bytes():
