@@ -9,7 +9,7 @@ and sent-direction rows stay out.
 """
 
 import pytest
-from conftest import completed_file, file_complete_event, file_item, info, item
+from conftest import file_complete_event, file_item, info, item
 
 from medre.adapters.simplexchat.worker import NativeEvents
 

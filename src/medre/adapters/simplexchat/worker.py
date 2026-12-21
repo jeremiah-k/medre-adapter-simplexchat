@@ -369,9 +369,7 @@ class NativeEvents:
             # same record path as an ordinary received row, so the owner's
             # decode and admission see one shape for both arrival routes.
             record = event.get("chatItem")
-            rows, deletions = (
-                [record] if isinstance(record, dict) else []
-            ), False
+            rows, deletions = ([record] if isinstance(record, dict) else []), False
         elif kind == "chatItemUpdated":
             if event["chatItem"]["chatItem"]["meta"].get("itemEdited") is not True:
                 return False
@@ -580,9 +578,8 @@ async def main() -> None:
                             # Files are sent as part of the message: the
                             # staged file rides ComposedMessage.fileSource
                             # and the caption rides msgContent.
-                            if (
-                                not isinstance(file_path, str)
-                                or not os.path.isabs(file_path)
+                            if not isinstance(file_path, str) or not os.path.isabs(
+                                file_path
                             ):
                                 raise ValueError("Invalid native file source")
                             composed["msgContent"] = {

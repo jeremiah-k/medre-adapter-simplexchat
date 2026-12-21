@@ -10,11 +10,8 @@ start a transfer, and which failures defer the record versus admit
 descriptor-only.
 """
 
-import asyncio
 from pathlib import Path
-from unittest.mock import AsyncMock
 
-import pytest
 from conftest import (
     NativeSession,
     attachment_seam,
@@ -252,7 +249,6 @@ async def test_permit_contention_defers_then_exhausts(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, seam)
     at_rest = str(tmp_path / "state" / "attachments" / "28-7")
     session.files_by_path[at_rest] = PAYLOAD
-    hold = asyncio.Event()
     holder = seam.permits.acquire()
     await holder.__aenter__()
     await started(adapter, ctx)
@@ -284,7 +280,9 @@ async def test_declared_size_mismatch_flows_to_admission(tmp_path):
 
 
 async def test_transfer_counters_surface_in_diagnostics(tmp_path):
-    adapter, session, ctx = make_adapter(tmp_path, attachment_seam(max_attachment_bytes=8))
+    adapter, session, ctx = make_adapter(
+        tmp_path, attachment_seam(max_attachment_bytes=8)
+    )
     await started(adapter, ctx)
     try:
         session.incoming(file_item(30))

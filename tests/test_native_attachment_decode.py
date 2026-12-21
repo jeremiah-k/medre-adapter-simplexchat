@@ -20,9 +20,7 @@ def codec(**overrides):
 
 
 def run(row, **config):
-    return codec(**config).decode(
-        info(), row, version=None, created_replay=False
-    )
+    return codec(**config).decode(info(), row, version=None, created_replay=False)
 
 
 def test_completed_file_row_decodes_as_message_file(tmp_path):
@@ -77,7 +75,10 @@ def test_invitation_and_mid_transfer_rows_do_not_decode(tmp_path):
 
 def test_deleted_and_edited_shapes_stay_excluded_for_file_rows(tmp_path):
     deleted = completed_file(36, path=tmp_path / "f")
-    deleted["meta"]["itemDeleted"] = {"type": "deleted", "deletedTs": "2026-10-18T01:02:03Z"}
+    deleted["meta"]["itemDeleted"] = {
+        "type": "deleted",
+        "deletedTs": "2026-10-18T01:02:03Z",
+    }
     assert run(deleted) is None
 
 

@@ -26,8 +26,8 @@ def test_fake_and_real_capabilities_agree():
 
 
 def test_file_events_route_native_for_the_declared_capability():
-    from uuid import uuid4
     from datetime import datetime, timezone
+    from uuid import uuid4
 
     from medre.core.events.canonical import CanonicalEvent
     from medre.core.events.metadata import EventMetadata

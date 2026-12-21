@@ -1,22 +1,22 @@
 import asyncio
 import logging
-from pathlib import Path
 from copy import deepcopy
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from medre.adapters.simplexchat.session import SessionError
 from medre.core.contracts.adapter import AdapterContext
+from medre.core.events.delivery import DeliveryAttemptProvenance
 from medre.core.ingress.content import (
     AttachmentContentUnavailableError,
     StoredAttachmentContent,
 )
-from medre.core.events.delivery import DeliveryAttemptProvenance
 from medre.core.rendering.renderer import RenderingResult
 
 from medre.adapters.simplexchat.config import SimplexChatConfig
+from medre.adapters.simplexchat.session import SessionError
 
 NOW = datetime(2026, 10, 18, tzinfo=timezone.utc)
 
@@ -253,7 +253,7 @@ class StoredContent:
 def stored_content_stub(*blobs):
     """A seam content stub that retains the given byte payloads in order."""
     content = StoredContent()
-    for index, data in enumerate(blobs):
+    for data in blobs:
         content.blobs[("evt-file", "sha256:" + "ab" * 32)] = data
     return content
 
@@ -441,7 +441,7 @@ class NativeSession:
                 raise SessionError("native acceptance failed")
             destination = args["destination"]
             payload = self.pending_files.get(args["file_id"], b"")
-            Path(destination).write_bytes(payload)
+            await asyncio.to_thread(Path(destination).write_bytes, payload)
             self.files_by_path[str(destination)] = payload
             return {"outcome": "accepted"}
         if op == "read_file":
@@ -451,7 +451,7 @@ class NativeSession:
             payload = self.files_by_path.get(args["path"])
             if payload is None:
                 raise SessionError("missing native file")
-            Path(args["spill"]).write_bytes(payload)
+            await asyncio.to_thread(Path(args["spill"]).write_bytes, payload)
             return {"outcome": "verified", "size": len(payload)}
         raise AssertionError(op)
 
