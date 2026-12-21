@@ -1,6 +1,7 @@
 import subprocess
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import msgspec
 import pytest
@@ -11,7 +12,11 @@ from medre.core.contracts.adapter import AdapterPermanentError
 from medre.core.rendering.renderer import RenderingContext
 
 from medre.adapters.simplexchat.codec import SimplexChatCodec
-from medre.adapters.simplexchat.config import conversation, prepare_config
+from medre.adapters.simplexchat.config import (
+    SimplexChatConfig,
+    conversation,
+    prepare_config,
+)
 from medre.adapters.simplexchat.fake import FakeSimplexChatAdapter
 from medre.adapters.simplexchat.renderer import SimplexChatRenderer
 
@@ -68,6 +73,30 @@ def test_provider_config_preflight_has_no_native_side_effects(tmp_path, monkeypa
     prepared = prepare_config(config, adapter_id="sx", paths=resolve(), routes=[])
     assert prepared.database_prefix.endswith("/adapters/sx/simplexchat/profile")
     assert not (tmp_path / "home").exists()
+
+
+def test_prepare_config_resolves_relative_paths(tmp_path, monkeypatch):
+    """Prepared state paths survive as absolute, never CWD-relative.
+
+    A configured ``./state`` passes validation as text, but the native
+    worker rejects relative file arguments and the ledgers would open
+    wherever the daemon happened to start. Runtime preparation resolves
+    every wire-relevant directory against the daemon's working directory
+    once, so receive, spill and send paths stay valid for the worker.
+    """
+    monkeypatch.chdir(tmp_path)
+    paths = resolve(environ={"MEDRE_HOME": str(tmp_path / "home")})
+    config = SimplexChatConfig(
+        "sx",
+        state_dir="./state",
+        database_prefix="profile",
+        native_cache_dir="cache",
+        chats=("group:1",),
+    )
+    prepared = prepare_config(config, adapter_id="sx", paths=paths, routes=())
+    assert Path(prepared.state_dir) == (tmp_path / "state").resolve()
+    assert Path(prepared.database_prefix) == (tmp_path / "profile").resolve()
+    assert Path(prepared.native_cache_dir) == (tmp_path / "cache").resolve()
 
 
 def test_registration_and_fake_do_not_import_native_sdk():

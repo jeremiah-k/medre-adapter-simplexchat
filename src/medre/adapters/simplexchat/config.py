@@ -118,7 +118,12 @@ def prepare_config(
         ("native_cache_dir", paths.cache_dir / "simplexchat"),
     ):
         value = getattr(config, name)
-        changes[name] = str(paths.expand_placeholder(value)) if value else str(default)
+        prepared = paths.expand_placeholder(value) if value else default
+        # The native worker validates its file arguments as absolute, and
+        # the ledgers and scratch open relative to this process: prepared
+        # paths must not stay dependent on the daemon's working directory,
+        # so a configured "./state" resolves here instead of surviving.
+        changes[name] = str(prepared.expanduser().resolve())
     config = replace(config, **changes).validate()
     for route in routes:
         if not route.enabled:
