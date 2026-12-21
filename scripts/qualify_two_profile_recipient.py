@@ -1013,6 +1013,12 @@ def _check_case_bindings(record: dict[str, Any], errors: list[str]) -> None:
             and file_case["send_ns"] < sender_worker["redrive_ready_ns"]
         ):
             errors.append("file_transfer: send predates sender readiness")
+        if (
+            type(file_case.get("send_ns")) is int
+            and type(sender_worker.get("stopped_ns")) is int
+            and file_case["send_ns"] > sender_worker["stopped_ns"]
+        ):
+            errors.append("file_transfer: send postdates the sender stop")
         _check_ledger(file_case.get("ledger"), errors, "file_transfer ledger")
         _check_attempt(
             file_case.get("expected_attempt"),
@@ -1039,6 +1045,8 @@ def _check_case_bindings(record: dict[str, Any], errors: list[str]) -> None:
                 errors.append(
                     "file_transfer: the completed transfer must admit as a file event"
                 )
+            if not isinstance(receipt.get("event_id"), str) or not receipt["event_id"]:
+                errors.append("file_transfer received_entry: event identity required")
             if receipt.get("channel") != recipient_target:
                 errors.append("file_transfer: admission on another channel")
             if receipt.get("provenance") != "live":
@@ -1077,6 +1085,12 @@ def _check_case_bindings(record: dict[str, Any], errors: list[str]) -> None:
                 "file_transfer: the oversize file must exceed the recipient budget"
             )
         covered_file(file_case.get("oversize_send_ns"), "file_transfer oversize send")
+        if (
+            type(file_case.get("oversize_send_ns")) is int
+            and type(sender_worker.get("stopped_ns")) is int
+            and file_case["oversize_send_ns"] > sender_worker["stopped_ns"]
+        ):
+            errors.append("file_transfer: oversize send postdates the sender stop")
         _check_ledger(
             file_case.get("oversize_ledger"), errors, "file_transfer oversize ledger"
         )
@@ -1103,6 +1117,10 @@ def _check_case_bindings(record: dict[str, Any], errors: list[str]) -> None:
             if refusal.get("event_kind") != "message.file":
                 errors.append(
                     "file_transfer: the refusal must record a file descriptor"
+                )
+            if not isinstance(refusal.get("event_id"), str) or not refusal["event_id"]:
+                errors.append(
+                    "file_transfer oversize_refusal: event identity required"
                 )
             if refusal.get("channel") != recipient_target:
                 errors.append("file_transfer: refusal on another channel")

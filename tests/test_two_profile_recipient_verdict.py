@@ -741,6 +741,47 @@ def test_file_admission_predating_send_is_refused():
     assert any("admission predates the send" in reason for reason in validate(record))
 
 
+def test_file_sends_stay_within_the_sender_lifecycle():
+    """Both file sends must fall inside the sender worker's lifetime.
+
+    The file worker's own window already bounds each send; the sender's
+    stop timestamp bounds them too, so evidence cannot show a sender
+    sending after it stopped. The recipient admission keeps only its
+    lower bound: an admission may land after the sender stopped.
+    """
+    record = qualified_record()
+    record["sender_worker"]["stopped_ns"] = 2400
+    refusals = validate(record)
+    assert any(
+        "file_transfer: send postdates the sender stop" in reason
+        for reason in refusals
+    )
+    assert any(
+        "file_transfer: oversize send postdates the sender stop" in reason
+        for reason in refusals
+    )
+
+
+def test_durable_file_identities_are_required():
+    """Both durable records must carry a nonempty event identity.
+
+    A receipt or refusal whose event_id is None or empty keeps its key
+    set and would otherwise pass as a complete durable record.
+    """
+    record = qualified_record()
+    record["cases"]["file_transfer"]["received_entry"]["event_id"] = ""
+    record["cases"]["file_transfer"]["oversize_refusal"]["event_id"] = None
+    refusals = validate(record)
+    assert any(
+        "file_transfer received_entry: event identity required" in reason
+        for reason in refusals
+    )
+    assert any(
+        "file_transfer oversize_refusal: event identity required" in reason
+        for reason in refusals
+    )
+
+
 def test_file_transfer_requires_the_xftp_path():
     record = qualified_record()
     record["cases"]["file_transfer"]["received_file_protocol"] = "smp"
