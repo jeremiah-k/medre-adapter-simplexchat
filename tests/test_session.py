@@ -87,6 +87,49 @@ class ChatApi:
     monkeypatch.setenv("PYTHONPATH", str(path))
 
 
+async def test_reply_consumed_before_retirement_never_blocks_the_session(config):
+    """A reply line that races the caller's cancellation is not re-registered.
+
+    Cancellation schedules the caller's resumption, so the reader can
+    consume a cancelled-but-still-pending command's reply before the
+    retirement handler runs. That command must not join ``late_awaits``:
+    no second reply can arrive, and every later non-contained call would
+    refuse until shutdown.
+    """
+    session = SimplexChatSession(config)
+    try:
+        command = "a" * 32
+        future = asyncio.get_running_loop().create_future()
+        future.cancel()
+        session.pending[command] = future
+        # The reader consumes the reply inside the race window.
+        session._consume_result_line(
+            command, {"kind": "result", "id": command, "result": True}
+        )
+        # The caller's retirement handler runs afterwards.
+        session._retire_contained(command, future)
+        assert command not in session.late_awaits
+        # The lost-line path marks the same race: a lost frame naming a
+        # cancelled-but-pending command answers it too.
+        command2 = "b" * 32
+        future2 = asyncio.get_running_loop().create_future()
+        future2.cancel()
+        session.pending[command2] = future2
+        session._lose_result_line(
+            b'{"kind":"result","id":"' + command2.encode() + b'","error":"x"}'
+        )
+        session._retire_contained(command2, future2)
+        assert command2 not in session.late_awaits
+        # An unconsumed cancellation still registers the late await.
+        command3 = "c" * 32
+        future3 = asyncio.get_running_loop().create_future()
+        future3.cancel()
+        session._retire_contained(command3, future3)
+        assert command3 in session.late_awaits
+    finally:
+        await session.stop()
+
+
 async def test_command_deadline_reaps_process_and_releases_lease(config, stub_sdk):
     session = SimplexChatSession(replace(config, command_timeout_seconds=0.05))
     await session.start()

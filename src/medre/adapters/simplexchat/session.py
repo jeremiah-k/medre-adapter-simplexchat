@@ -44,6 +44,12 @@ class SimplexChatSession:
         # while this lock is free; new non-contained work refuses instead
         # of queueing behind it.
         self.late_awaits: set[str] = set()
+        # Command ids whose result line already arrived — consumed by the
+        # reader, possibly while the caller's cancellation was still being
+        # delivered. The retirement handler consults this set so a command
+        # whose reply no second line can ever deliver never registers as a
+        # late await.
+        self.answered: set[str] = set()
         self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
         self.stop_lock = asyncio.Lock()
@@ -170,29 +176,7 @@ class SimplexChatSession:
                 elif record["kind"] == "wake":
                     self.wake.set()
                 elif record["kind"] == "result":
-                    command = record.get("id")
-                    future = self.pending.get(command)
-                    if future is not None and not future.done():
-                        if "error" in record:
-                            future.set_exception(
-                                SessionError("SimpleX native command rejected")
-                            )
-                        elif "result" in record:
-                            future.set_result(record["result"])
-                        else:
-                            # A result record without either payload is one
-                            # unreadable reply, not a failed worker: the
-                            # matching command fails recoverably and the
-                            # surviving stream keeps being read.
-                            future.set_exception(
-                                SessionError(
-                                    "SimpleX native result line was unreadable"
-                                )
-                            )
-                    elif isinstance(command, str):
-                        # A late reply for a retired contained command: the
-                        # worker's serial loop is free again.
-                        self.late_awaits.discard(command)
+                    self._consume_result_line(record.get("id"), record)
                 else:
                     raise SessionError("SimpleX native worker failed")
         except Exception:
@@ -226,10 +210,63 @@ class SimplexChatSession:
             # The lost frame named the id, so the worker's serial loop is
             # free again.
             self.late_awaits.discard(command)
+            if future is not None:
+                # The frame consumed the reply, whichever side of the
+                # caller's cancellation this read lands on.
+                self.answered.add(command)
         if future is not None and not future.done():
             future.set_exception(
                 SessionError("SimpleX native result line was unreadable")
             )
+
+    def _consume_result_line(self, command: Any, record: dict[str, Any]) -> None:
+        """Dispatch one well-formed result line to the command it answers.
+
+        A reply whose future is still pending answers it. A reply whose id
+        the contained deadline already retired frees the worker's serial
+        loop. And a reply that raced the caller's cancellation — the
+        future was cancelled while still pending, before the retirement
+        handler ran — is marked answered: cancellation schedules the
+        caller's resumption, so the reader can consume the reply in that
+        window, and the handler must not then register a command whose
+        reply no second line can ever deliver.
+        """
+        future = self.pending.get(command) if isinstance(command, str) else None
+        if future is not None and not future.done():
+            self.answered.add(command)
+            if "error" in record:
+                future.set_exception(SessionError("SimpleX native command rejected"))
+            elif "result" in record:
+                future.set_result(record["result"])
+            else:
+                # A result record without either payload is one unreadable
+                # reply, not a failed worker: the matching command fails
+                # recoverably and the surviving stream keeps being read.
+                future.set_exception(
+                    SessionError("SimpleX native result line was unreadable")
+                )
+        elif isinstance(command, str):
+            # A late reply for a retired contained command: the worker's
+            # serial loop is free again.
+            self.late_awaits.discard(command)
+            if future is not None:
+                # The future is cancelled but still pending: the reply
+                # raced the caller's cancellation and was consumed here,
+                # before retirement.
+                self.answered.add(command)
+
+    def _retire_contained(self, command: str, future: asyncio.Future[Any]) -> None:
+        """Retire one contained command id whose outcome stayed uncertain.
+
+        The retired id joins ``late_awaits`` until its reply is observed
+        or lost — unless a reply line already consumed it between the
+        caller's cancellation and this retirement, in which case
+        registering it would refuse every later non-contained call until
+        shutdown.
+        """
+        self.pending.pop(command, None)
+        if command not in self.answered:
+            self.late_awaits.add(command)
 
     async def call(
         self, operation: str, *, contained_deadline: bool = False, **args: Any
@@ -285,15 +322,15 @@ class SimplexChatSession:
                     # call — stopping the worker there would leave one
                     # attachment timeout stalling every later event poll
                     # until restart. The retired id joins ``late_awaits``
-                    # until its reply is observed or lost: the worker's
+                    # through ``_retire_contained`` — unless its reply was
+                    # already consumed (``answered``) — and stays there
+                    # until the reply is observed or lost: the worker's
                     # serial command loop may still be blocked inside the
                     # native read, so new non-contained calls refuse before
                     # writing instead of queueing behind it. Every other
                     # operation and every transport failure keeps the
                     # abort-on-uncertain policy.
-                    self.pending.pop(command, None)
-                    if not future.done() or future.cancelled():
-                        self.late_awaits.add(command)
+                    self._retire_contained(command, future)
                     if isinstance(exc, TimeoutError):
                         raise SessionError(
                             "SimpleX native command outcome is uncertain"
@@ -316,6 +353,7 @@ class SimplexChatSession:
                 ) from None
             finally:
                 self.pending.pop(command, None)
+                self.answered.discard(command)
                 if not future.done():
                     future.cancel()
                 elif not future.cancelled():
