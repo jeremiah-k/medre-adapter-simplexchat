@@ -8,10 +8,55 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
+from medre.core.events.attachments import AttachmentDescriptor
 from medre.core.events.canonical import CanonicalEvent, EventRelation, NativeRef
 from medre.core.events.metadata import EventMetadata, NativeMetadata, TransportMetadata
 
 from .config import SimplexChatConfig, plain_text
+
+#: Native ``msgContent`` types that identify a file carrier's media kind.
+#: Every other carrier type decodes as a plain ``file`` descriptor.
+_FILE_CONTENT_KINDS = {
+    "image": "image",
+    "video": "video",
+    "voice": "audio",
+}
+
+
+def _completed_file(native_file: Any, content_type: Any):
+    """Return a completed received file's identity tuple, or ``None``.
+
+    Only ``rcvComplete`` carriers with usable id, name, declared size and
+    at-rest source decode; invitations, mid-transfer rows and malformed
+    fields never become canonical events. The tuple carries the facts the
+    native projection repeats — no crypto material, which stays in the
+    native row the acquisition step reads.
+    """
+    if not isinstance(native_file, Mapping):
+        return None
+    file_id = native_file.get("fileId")
+    if type(file_id) is not int or not 1 <= file_id <= 2**63 - 1:
+        return None
+    file_name = native_file.get("fileName")
+    if not isinstance(file_name, str) or not file_name:
+        return None
+    file_size = native_file.get("fileSize")
+    if type(file_size) is not int or file_size < 0:
+        return None
+    status = native_file.get("fileStatus")
+    if not isinstance(status, Mapping) or status.get("type") != "rcvComplete":
+        return None
+    source = native_file.get("fileSource")
+    if (
+        not isinstance(source, Mapping)
+        or not isinstance(source.get("filePath"), str)
+        or not source["filePath"]
+    ):
+        return None
+    if not isinstance(content_type, str):
+        content_type = ""
+    kind = _FILE_CONTENT_KINDS.get(content_type, "file")
+    return file_id, file_name, file_size, source["filePath"], kind
 
 
 def _mapping(value: object) -> Mapping[str, Any]:
@@ -195,6 +240,7 @@ class SimplexChatCodec:
         if type(item_id) is not int or not 1 <= item_id <= 2**63 - 1:
             return None
         kind = self.mutation_kind(meta)
+        completed: tuple[int, str, int, str, str] | None = None
         deleted = kind == "deleted"
         timestamp_source: object = meta.get("itemTs")
         if created_replay and kind == "edited":
@@ -214,16 +260,32 @@ class SimplexChatCodec:
             event_kind = "message.created"
             text = replay_content.get("text")
         elif kind is None:
-            if (
+            native_file = item.get("file")
+            if native_file is not None:
+                # A received file carrier: only a completed transfer with
+                # usable identity decodes, and only as message.file. The
+                # caption is the message text; the descriptor starts in the
+                # declared (retention-pending) form.
+                completed = _completed_file(native_file, message.get("type"))
+                if (
+                    content.get("type") != "rcvMsgContent"
+                    or completed is None
+                    or meta.get("itemEdited") is not False
+                    or meta.get("itemDeleted") is not None
+                    or meta.get("itemLive") is True
+                ):
+                    return None
+                event_kind = "message.file"
+            elif (
                 content.get("type") != "rcvMsgContent"
                 or message.get("type") != "text"
                 or meta.get("itemEdited") is not False
                 or meta.get("itemDeleted") is not None
                 or meta.get("itemLive") is True
-                or item.get("file") is not None
             ):
                 return None
-            event_kind = "message.created"
+            else:
+                event_kind = "message.created"
         elif deleted:
             # Source-side deletion vocabulary only: blocked/blockedByAdmin
             # rows change this profile's local visibility, not the source.
@@ -266,7 +328,12 @@ class SimplexChatCodec:
             # A created-replay row's text came from its resolved version
             # row; a plain created or deleted row reads its own body.
             text = message.get("text")
-        if event_kind != "message.deleted" and (
+        if event_kind == "message.file":
+            # A file caption may be empty and is not the text budget's
+            # subject; control characters stay rejected.
+            if not plain_text(text):
+                return None
+        elif event_kind != "message.deleted" and (
             not plain_text(text)
             or not text.strip()
             or len(text.encode()) > self.config.max_text_bytes
@@ -304,7 +371,7 @@ class SimplexChatCodec:
         if timestamp is None:
             return None
         reference = self.reference(channel, item_id)
-        if event_kind == "message.created":
+        if event_kind in {"message.created", "message.file"}:
             mutation_reference = reference
             quote = item.get("quotedItem")
             relations: tuple[EventRelation, ...] = ()
@@ -338,6 +405,22 @@ class SimplexChatCodec:
                     None,
                 ),
             )
+        payload: dict[str, object]
+        if event_kind == "message.deleted":
+            payload = {}
+        elif event_kind == "message.file":
+            assert completed is not None
+            file_id, file_name, file_size, file_path, file_kind = completed
+            payload = {
+                "body": text,
+                "attachment": AttachmentDescriptor(
+                    kind=file_kind,
+                    filename=file_name,
+                    size_bytes=file_size,
+                ).to_declared_payload(),
+            }
+        else:
+            payload = {"body": text}
         label = _display_name(label) or sender
         display_name = _display_name(member_profile.get("displayName"))
         full_name = _display_name(member_profile.get("fullName"))
@@ -377,6 +460,18 @@ class SimplexChatCodec:
             public_facts["member_role"] = native["member_role"]
         if public_facts:
             native["public_facts"] = public_facts
+        if completed is not None:
+            file_id, file_name, file_size, file_path, file_kind = completed
+            # Adapter-owned locator facts for the acquisition step. At-rest
+            # crypto arguments stay in the native row and never enter the
+            # canonical namespace.
+            native["file"] = {
+                "kind": file_kind,
+                "file_id": file_id,
+                "file_name": file_name,
+                "file_size": file_size,
+                "file_path": file_path,
+            }
         return CanonicalEvent(
             event_id=str(
                 uuid5(
@@ -393,7 +488,7 @@ class SimplexChatCodec:
             parent_event_id=None,
             lineage=(),
             relations=relations,
-            payload={} if event_kind == "message.deleted" else {"body": text},
+            payload=payload,
             source_native_ref=NativeRef(
                 self.config.adapter_id, channel, mutation_reference
             ),
