@@ -87,6 +87,49 @@ class ChatApi:
     monkeypatch.setenv("PYTHONPATH", str(path))
 
 
+async def test_reply_consumed_before_retirement_never_blocks_the_session(config):
+    """A reply line that races the caller's cancellation is not re-registered.
+
+    Cancellation schedules the caller's resumption, so the reader can
+    consume a cancelled-but-still-pending command's reply before the
+    retirement handler runs. That command must not join ``late_awaits``:
+    no second reply can arrive, and every later non-contained call would
+    refuse until shutdown.
+    """
+    session = SimplexChatSession(config)
+    try:
+        command = "a" * 32
+        future = asyncio.get_running_loop().create_future()
+        future.cancel()
+        session.pending[command] = future
+        # The reader consumes the reply inside the race window.
+        session._consume_result_line(
+            command, {"kind": "result", "id": command, "result": True}
+        )
+        # The caller's retirement handler runs afterwards.
+        session._retire_contained(command, future)
+        assert command not in session.late_awaits
+        # The lost-line path marks the same race: a lost frame naming a
+        # cancelled-but-pending command answers it too.
+        command2 = "b" * 32
+        future2 = asyncio.get_running_loop().create_future()
+        future2.cancel()
+        session.pending[command2] = future2
+        session._lose_result_line(
+            b'{"kind":"result","id":"' + command2.encode() + b'","error":"x"}'
+        )
+        session._retire_contained(command2, future2)
+        assert command2 not in session.late_awaits
+        # An unconsumed cancellation still registers the late await.
+        command3 = "c" * 32
+        future3 = asyncio.get_running_loop().create_future()
+        future3.cancel()
+        session._retire_contained(command3, future3)
+        assert command3 in session.late_awaits
+    finally:
+        await session.stop()
+
+
 async def test_command_deadline_reaps_process_and_releases_lease(config, stub_sdk):
     session = SimplexChatSession(replace(config, command_timeout_seconds=0.05))
     await session.start()
@@ -396,6 +439,85 @@ async def test_cancelled_call_terminates_native_owner(config, stub_sdk):
         await call
     assert session.process.returncode is not None
     await session.stop()
+
+
+async def test_cancelled_while_queued_on_the_lock_is_pre_write(config, stub_sdk):
+    """A call cancelled before its request was written keeps the owner.
+
+    The session lock queue is the only suspension point before the write,
+    so a caller cancelled there receives the pre-write marker — still a
+    cancellation for every handler — instead of the bare exception the
+    post-write arm raises. The abort-on-uncertain stop must not run for
+    command bytes that never existed.
+    """
+    from medre.adapters.simplexchat.session import PreWriteCancellation
+
+    session = SimplexChatSession(config)
+    await session.start()
+    process = session.process
+    try:
+        async with session.lock:
+            queued = asyncio.create_task(session.call("groups"))
+            for _ in range(4):
+                await asyncio.sleep(0)
+            assert not queued.done()
+            assert not session.failed
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError) as excinfo:
+                await queued
+            assert isinstance(excinfo.value, PreWriteCancellation)
+        assert process.returncode is None
+        assert not session.failed
+        # The session stays usable: no abort ran, so the next call writes
+        # and the worker answers it.
+        reply = await asyncio.wait_for(session.call("start"), 1)
+        assert reply is True
+    finally:
+        await session.stop()
+
+
+async def test_outer_deadline_on_contained_call_keeps_the_owner(
+    config, stub_sdk, monkeypatch
+):
+    """An outer ``wait_for`` expiring a contained call must not stop the worker.
+
+    The attachment transfer path wraps its contained ``read_file`` lookup
+    in its own policy deadline, so the session observes the cancellation
+    as ``CancelledError`` rather than its own ``TimeoutError``. The
+    containment must treat both alike — retire the pending id and keep
+    the owned worker running — because stopping the owner there would
+    leave one attachment timeout stalling every later event poll until
+    restart. The caller's cancellation still propagates.
+    """
+    from conftest import wait_until
+
+    monkeypatch.setenv("STUB_ITEM_DELAY", "1.5")
+    session = SimplexChatSession(replace(config, command_timeout_seconds=5.0))
+    await session.start()
+    process = session.process
+    try:
+        call = asyncio.create_task(
+            session.call(
+                "item_versions",
+                chat_type="group",
+                chat_id=1,
+                item_id=5,
+                contained_deadline=True,
+            )
+        )
+        await wait_until(lambda: bool(session.pending))
+        # The outer deadline cancels the call mid-flight.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(call, timeout=0.2)
+        assert process.returncode is None
+        assert not session.failed
+        # The retired id waits out the worker's blocked native read; a
+        # late reply retires it and commands serve again.
+        assert session.late_awaits
+        await wait_until(lambda: not session.late_awaits)
+        assert await session.call("events") == []
+    finally:
+        await session.stop()
 
 
 @pytest.mark.skipif(

@@ -94,7 +94,7 @@ async def test_reply_carries_exactly_the_newest_version():
             chat_type="group",
             chat_id=1,
             item_id=20,
-        ) == {"outcome": "verified", "version": newest}
+        ) == {"outcome": "verified", "version": newest, "file": None}
 
 
 async def test_rows_without_usable_version_ids_stay_unverified():
@@ -133,7 +133,7 @@ async def test_a_long_version_history_serializes_only_the_newest_row():
         chat_type="group",
         chat_id=1,
         item_id=20,
-    ) == {"outcome": "verified", "version": newest}
+    ) == {"outcome": "verified", "version": newest, "file": None}
 
 
 class AnchorApi:

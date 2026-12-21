@@ -9,9 +9,12 @@ from medre.core.contracts.adapter import (
     AdapterContext,
     AdapterHandoffResult,
     AdapterInfo,
+    AdapterPermanentError,
     AdapterSendError,
 )
+from medre.core.events.attachments import attachment_descriptor_from_event_payload
 from medre.core.events.canonical import CanonicalEvent
+from medre.core.ingress.content import AttachmentContentUnavailableError
 from medre.core.rendering.renderer import RenderingResult
 from medre.core.supervision.diagnostic_contract import COMMON_DIAGNOSTIC_KEYS
 
@@ -45,6 +48,7 @@ class FakeSimplexChatAdapter(SimplexChatAdapter):
             )
         super().__init__(config or SimplexChatConfig(adapter_id, chats=("group:1",)))
         self.delivered_payloads: list[RenderingResult] = []
+        self.delivered_attachments: list[dict[str, object]] = []
 
     async def start(self, ctx: AdapterContext) -> None:
         self.ctx = ctx
@@ -58,6 +62,45 @@ class FakeSimplexChatAdapter(SimplexChatAdapter):
         validate_payload(result, self.config)
         if self.state != "healthy":
             raise AdapterSendError("SimpleX fake is not started")
+        if "attachment" in result.payload:
+            # SDK-free parity for the media contract: the offline lane
+            # drives the same seam staging as the real delivery leg — the
+            # shared loader acquires one transfer permit and loads the
+            # retained bytes under the policy deadline — and records the
+            # measured facts it observed. Only the native upload stays
+            # live-tier behavior; content is never fabricated.
+            descriptor = attachment_descriptor_from_event_payload(result.payload)
+            if descriptor is None or not descriptor.retained:
+                reason = (
+                    descriptor.unavailable_reason if descriptor is not None else None
+                )
+                raise AdapterPermanentError(
+                    f"attachment_unavailable:{reason or 'not_retained'}"
+                )
+            seam = self.ctx.attachments if self.ctx is not None else None
+            if seam is None or not seam.policy.enabled:
+                raise AdapterPermanentError("attachment_unavailable:policy_disabled")
+            content_ref = descriptor.content_ref
+            assert content_ref is not None
+            try:
+                stored = await self._load_attachment(seam, result.event_id, content_ref)
+            except AttachmentContentUnavailableError as exc:
+                raise AdapterPermanentError(
+                    f"attachment_unavailable:{exc.reason}"
+                ) from None
+            except TimeoutError:
+                # Covers the transfer deadline and the permit acquisition
+                # wait (its expiry subclasses TimeoutError).
+                raise AdapterSendError(
+                    "attachment transfer timed out", transient=True
+                ) from None
+            record = descriptor.to_payload()
+            record["size_bytes"] = stored.size_bytes
+            self.delivered_attachments.append(record)
+            del self.delivered_attachments[:-1000]
+        # Delivery records only what preparation produced: a policy or
+        # content failure above raises before this point, so a failed or
+        # retried handoff never inflates the delivered diagnostics.
         self.delivered_payloads.append(result)
         del self.delivered_payloads[:-1000]
         return AdapterHandoffResult(

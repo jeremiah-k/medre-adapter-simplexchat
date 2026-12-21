@@ -24,10 +24,19 @@ int64 values. Active ordinary groups and active accepted contacts are eligible;
 private member-support conversations are excluded. Native references and sender
 identities MUST include the profile and user scope.
 
-Only complete unedited received text is canonical message history. Native sent
-items, files, controls, blocked or locally hidden group members, and partial live
-messages MUST NOT enter the canonical stream. Metadata exports only the versioned
-public projection described by the native namespace schema.
+Only complete unedited received text and eligible completed file transfers are
+canonical message history: a received carrier whose transfer completed decodes
+as a `message.file` event — the caption is the message text and the descriptor
+names the transfer, admitted with its retained bytes or as an explicit
+unavailable descriptor when policy refuses the fetch. Native sent items,
+unfinished file carriers (invitations and in-flight transfers), controls,
+blocked or locally hidden group members, and partial live messages MUST NOT
+enter the canonical stream. The invitation exclusion is consumptive rather
+than absolute: a policy-disabled or over-budget invitation admits once as a
+descriptor-only `message.file` event carrying the stable reason
+(`policy_disabled` / `oversized`) and marks the native record processed, so
+the completed transfer behind it never admits a second time. Metadata exports
+only the versioned public projection described by the native namespace schema.
 
 Remote chat-item mutations decode into canonical mutation events beside created
 history. A `chatItemUpdated` row whose `CIMeta.itemEdited` is set decodes as
@@ -209,9 +218,9 @@ checks int64 conversation IDs and finite timeout values. CLI environment overrid
 select the same profile as the bridge. Discovery output escapes terminal controls
 and keeps unknown native exception text private.
 
-Text, direct/group conversations, native store-and-forward, native replies and
-fallback threads are advertised. Attachments, edits, reactions, deletions, typing,
-read receipts, presence and puppeting are not advertised. Source-side mutation
+Text, direct/group conversations, native store-and-forward, native replies,
+fallback threads and file transfers are advertised. Edits, reactions, deletions,
+typing, read receipts, presence and puppeting are not advertised. Source-side mutation
 decode changes no advertised destination capability: as a destination SimpleX
 keeps edits and deletions `unsupported`, and core's relation-target binding gate
 still suppresses unbound mutation deliveries. The bridge does not extend a
