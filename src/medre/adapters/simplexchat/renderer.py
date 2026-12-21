@@ -92,8 +92,12 @@ class SimplexChatRenderer:
                 raise SimplexAttachmentUnavailableError(
                     f"attachment_unavailable:{descriptor.unavailable_reason}"
                 )
-            if not text and descriptor.filename:
-                text = descriptor.filename
+            if not text:
+                # A retained descriptor may omit its filename; staging
+                # stages those bytes under the fallback basename, so the
+                # caption accepts the same shape instead of refusing an
+                # empty body.
+                text = descriptor.filename or "attachment.bin"
         raw_body = text
         fallback = ctx.delivery_strategy == "fallback_text"
         replies = [rel for rel in event.relations if rel.relation_type == "reply"]

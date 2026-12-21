@@ -5,10 +5,13 @@ from pathlib import Path
 
 import msgspec
 import pytest
-from conftest import info, item, rendered
+from conftest import NOW, info, item, rendered
 from medre.config.loader import parse_runtime_config
 from medre.config.paths import resolve
 from medre.core.contracts.adapter import AdapterPermanentError
+from medre.core.events.attachments import ATTACHMENT_PAYLOAD_KEY
+from medre.core.events.canonical import CanonicalEvent
+from medre.core.events.metadata import EventMetadata
 from medre.core.rendering.renderer import RenderingContext
 
 from medre.adapters.simplexchat.codec import SimplexChatCodec
@@ -318,6 +321,43 @@ async def test_malformed_canonical_text_never_becomes_native_content(config, pay
         await SimplexChatRenderer({"sx": config}).render(
             event, RenderingContext("direct", "sx", "group:1", "simplexchat")
         )
+
+
+async def test_unnamed_retained_file_falls_back_to_the_attachment_caption(config):
+    """An unnamed retained file renders with the staging fallback caption.
+
+    Staging accepts a retained descriptor without a filename and stages
+    its bytes under attachment.bin; rendering must accept the same
+    descriptor, or an empty body with an unnamed file would refuse a
+    send whose bytes staging already admitted.
+    """
+    event = CanonicalEvent(
+        event_id="evt-file",
+        event_kind="message.file",
+        schema_version=1,
+        timestamp=NOW,
+        source_adapter="other",
+        source_transport_id="peer",
+        source_channel_id="other:1",
+        parent_event_id=None,
+        lineage=(),
+        relations=(),
+        payload={
+            "body": "",
+            ATTACHMENT_PAYLOAD_KEY: {
+                "kind": "file",
+                "size_bytes": 4,
+                "content_ref": "sha256:" + "ab" * 32,
+            },
+        },
+        source_native_ref=None,
+        metadata=EventMetadata(),
+    )
+    result = await SimplexChatRenderer({"sx": config}).render(
+        event,
+        RenderingContext("direct", config.adapter_id, config.chats[0], "simplexchat"),
+    )
+    assert result.payload["text"] == "attachment.bin"
 
 
 async def test_disabled_relay_prefix_omits_diagnostics(config):
