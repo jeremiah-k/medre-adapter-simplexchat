@@ -220,16 +220,20 @@ async def test_read_failure_exhausts_into_fetch_exhausted(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
     seed_transfer(session)
     session.fail_read = True
+    at_rest = tmp_path / "state" / "attachments" / "26-7"
+    at_rest.parent.mkdir(parents=True, exist_ok=True)
+    at_rest.write_bytes(PAYLOAD)
     await started(adapter, ctx)
     try:
-        session.incoming_event(
-            file_complete_event(26, path=tmp_path / "state" / "attachments" / "26-7")
-        )
+        session.incoming_event(file_complete_event(26, path=str(at_rest)))
         await wait_until(lambda: ctx.admit_inbound.await_count == 1)
         event, _, attachment = admitted_event(ctx)
         assert attachment is None
         descriptor = attachment_descriptor_from_event_payload(event.payload)
         assert descriptor.unavailable_reason == "fetch_exhausted"
+        # The exhausted admission consumes the record, so the at-rest
+        # receive scratch dies with it instead of leaking.
+        assert not at_rest.exists()
     finally:
         await stopped(adapter)
 
@@ -267,6 +271,9 @@ async def test_lying_declared_size_admits_oversized_from_the_capped_read(tmp_pat
         descriptor = attachment_descriptor_from_event_payload(event.payload)
         assert descriptor.unavailable_reason == "oversized"
         assert session.read_calls[0]["cap"] == 1024
+        # The oversized admission consumes the record; the never-read
+        # at-rest copy does not outlive it.
+        assert not Path(at_rest).exists()
     finally:
         await stopped(adapter)
 
@@ -286,7 +293,10 @@ async def test_transfer_acceptance_failure_stays_retryable_then_drops(tmp_path):
 async def test_permit_contention_defers_then_exhausts(tmp_path):
     seam = attachment_seam(max_concurrent=1, transfer_timeout_seconds=0.05)
     adapter, session, ctx = make_adapter(tmp_path, seam)
-    at_rest = str(tmp_path / "state" / "attachments" / "28-7")
+    at_rest_path = tmp_path / "state" / "attachments" / "28-7"
+    at_rest_path.parent.mkdir(parents=True, exist_ok=True)
+    at_rest_path.write_bytes(PAYLOAD)
+    at_rest = str(at_rest_path)
     session.files_by_path[at_rest] = PAYLOAD
     holder = seam.permits.acquire()
     await holder.__aenter__()
@@ -295,10 +305,14 @@ async def test_permit_contention_defers_then_exhausts(tmp_path):
         session.incoming_event(file_complete_event(28, path=at_rest))
         await wait_until(lambda: adapter.inbound_attachment_deferred >= 1)
         assert ctx.admit_inbound.await_count == 0
+        # A deferral keeps the at-rest copy for the retrying record.
+        assert at_rest_path.exists()
         await holder.__aexit__(None, None, None)
         await wait_until(lambda: ctx.admit_inbound.await_count == 1)
         _, _, attachment = admitted_event(ctx)
         assert attachment is not None and attachment.data == PAYLOAD
+        # The retained admission consumed the record; scratch dies with it.
+        assert not at_rest_path.exists()
     finally:
         await stopped(adapter)
 
@@ -314,6 +328,26 @@ async def test_declared_size_mismatch_flows_to_admission(tmp_path):
         _, _, attachment = admitted_event(ctx)
         assert attachment.data == b"12345"
         assert attachment.declared_size == 64
+    finally:
+        await stopped(adapter)
+
+
+async def test_policy_disabled_completed_transfer_discards_its_scratch(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, seam=None)
+    at_rest = tmp_path / "state" / "attachments" / "33-7"
+    at_rest.parent.mkdir(parents=True, exist_ok=True)
+    at_rest.write_bytes(PAYLOAD)
+    await started(adapter, ctx)
+    try:
+        session.incoming_event(file_complete_event(33, path=str(at_rest)))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, _, attachment = admitted_event(ctx)
+        assert attachment is None
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+        assert descriptor.unavailable_reason == "policy_disabled"
+        # The descriptor-only admission consumes the record; the at-rest
+        # copy the runtime will never read does not outlive it.
+        assert not at_rest.exists()
     finally:
         await stopped(adapter)
 
