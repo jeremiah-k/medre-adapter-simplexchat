@@ -240,6 +240,37 @@ async def _release_after_read(
         await permit_cm.__aexit__(None, None, None)
 
 
+async def _release_after_native_read(
+    read_task: asyncio.Future[Any],
+    permit_cm: contextlib.AbstractAsyncContextManager[None],
+    session: Any,
+) -> None:
+    """Release one inbound-read permit only after the native read stops.
+
+    The worker replies only after its read finishes, so a landed reply
+    proves completion; a contained deadline instead retires the call
+    while the worker can still be executing the read. The reaper awaits
+    the read task, then holds the permit until the session's late awaits
+    retire — every retired contained read's reply has landed or been
+    lost — or until the worker is confirmed gone, whichever comes first.
+    The worker-side read deadline bounds the wait, and the concurrency
+    cap therefore keeps counting a read that is still executing.
+    """
+    try:
+        await read_task
+    except Exception:  # nosec B110 - the stalled result is discarded
+        pass
+    try:
+        while (
+            session.late_awaits
+            and not session.failed
+            and (session.process is None or session.process.returncode is None)
+        ):
+            await asyncio.sleep(0.05)
+    finally:
+        await permit_cm.__aexit__(None, None, None)
+
+
 def _truncate_utf8(name: str, limit: int) -> str:
     """Cut *name* to at most *limit* UTF-8 bytes on a character boundary."""
     encoded = name.encode("utf-8")
@@ -1455,8 +1486,18 @@ class SimplexChatAdapter(AdapterContract):
         return at_rest if owned else None
 
     def _reap_after_read(self, read_task: asyncio.Future[Any], permit_cm: Any) -> None:
-        """Hand one held permit to a reaper until the actual read stops."""
+        """Hand one held permit to a reaper until the actual load stops."""
         reaper = asyncio.ensure_future(_release_after_read(read_task, permit_cm))
+        reaper.add_done_callback(self._stalled_transfers.discard)
+        self._stalled_transfers.add(reaper)
+
+    def _reap_after_native_read(
+        self, read_task: asyncio.Future[Any], permit_cm: Any
+    ) -> None:
+        """Hand one held permit to a reaper until the native read retires."""
+        reaper = asyncio.ensure_future(
+            _release_after_native_read(read_task, permit_cm, self.session)
+        )
         reaper.add_done_callback(self._stalled_transfers.discard)
         self._stalled_transfers.add(reaper)
 
@@ -1685,6 +1726,7 @@ class SimplexChatAdapter(AdapterContract):
         spill = spill_dir / uuid4().hex
         permit_cm = seam.permits.acquire()
         held = False
+        replied = False
         try:
             try:
                 await permit_cm.__aenter__()
@@ -1708,6 +1750,7 @@ class SimplexChatAdapter(AdapterContract):
                 reply = await asyncio.wait_for(
                     asyncio.shield(read_task), timeout=timeout
                 )
+                replied = True
             except TimeoutError:
                 # The deadline cancels the waiter, not the read: the worker
                 # stays inside the native read and writes its spill before
@@ -1717,7 +1760,7 @@ class SimplexChatAdapter(AdapterContract):
                 # spill path joins the reclaim set for the drain and stop
                 # passes, which alone can retire it.
                 held = False
-                self._reap_after_read(read_task, permit_cm)
+                self._reap_after_native_read(read_task, permit_cm)
                 self._spill_reclaims.add(str(spill))
                 return self._defer_or_exhaust(
                     event, holder, provenance, "attachment transfer timed out", discard
@@ -1726,7 +1769,7 @@ class SimplexChatAdapter(AdapterContract):
                 # Shutdown cancellation also leaves the read running: hand
                 # it the permit exactly as on deadline, then propagate.
                 held = False
-                self._reap_after_read(read_task, permit_cm)
+                self._reap_after_native_read(read_task, permit_cm)
                 self._spill_reclaims.add(str(spill))
                 raise
             outcome = reply.get("outcome") if isinstance(reply, Mapping) else None
@@ -1758,7 +1801,17 @@ class SimplexChatAdapter(AdapterContract):
             )
         finally:
             if held:
-                await permit_cm.__aexit__(None, None, None)
+                # The worker replies only after the native read stops, so
+                # a landed reply proves the read finished; a contained
+                # deadline instead retires the call while the worker may
+                # still be executing it. The permit then joins the reaper,
+                # which releases it only once the session's late awaits
+                # retire or the worker is confirmed gone.
+                if replied:
+                    await permit_cm.__aexit__(None, None, None)
+                else:
+                    held = False
+                    self._reap_after_native_read(read_task, permit_cm)
             try:
                 await asyncio.to_thread(spill.unlink, True)
             except OSError:

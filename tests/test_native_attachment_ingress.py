@@ -676,6 +676,58 @@ async def test_inbound_deadline_keeps_the_permit_until_the_read_stops(tmp_path):
         await stopped(adapter)
 
 
+async def test_native_read_permit_releases_after_the_late_awaits_retire():
+    """The native reaper holds the permit while a retired read may run.
+
+    A contained deadline retires the call while the worker can still be
+    executing the read: the reaper releases the permit only once the
+    session's late awaits retire, so the cap keeps counting a read that
+    is still executing. A confirmed-dead worker releases immediately.
+    """
+    from types import SimpleNamespace
+
+    from medre.adapters.simplexchat.adapter import _release_after_native_read
+    from medre.core.ingress.content import AttachmentTransferPermitTimeoutError
+
+    seam = attachment_seam(transfer_timeout_seconds=0.05)
+    session = SimpleNamespace(late_awaits={"stalled"}, failed=False, process=None)
+    read_task: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    permit_cm = seam.permits.acquire()
+    await permit_cm.__aenter__()
+    reaper = asyncio.ensure_future(
+        _release_after_native_read(read_task, permit_cm, session)
+    )
+    try:
+        # A read whose containment already retired still occupies the cap.
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        session.late_awaits.clear()
+        read_task.set_result(None)
+        await asyncio.wait_for(reaper, 2)
+        async with seam.permits.acquire():
+            pass
+    finally:
+        session.late_awaits.clear()
+        if not read_task.done():
+            read_task.set_result(None)
+        await asyncio.wait_for(reaper, 2)
+
+    # A confirmed-dead worker releases without waiting for retirement.
+    dead = SimpleNamespace(late_awaits={"stuck"}, failed=True, process=None)
+    seam2 = attachment_seam(transfer_timeout_seconds=0.05)
+    finished: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    finished.set_result(None)
+    permit_cm2 = seam2.permits.acquire()
+    await permit_cm2.__aenter__()
+    reaper2 = asyncio.ensure_future(
+        _release_after_native_read(finished, permit_cm2, dead)
+    )
+    await asyncio.wait_for(reaper2, 2)
+    async with seam2.permits.acquire():
+        pass
+
+
 async def test_inbound_cancellation_keeps_the_read_permit(tmp_path):
     """A cancelled contained read hands its permit to the reaper too.
 
