@@ -274,20 +274,36 @@ class SimplexChatSession:
                 BrokenPipeError,
                 ConnectionResetError,
             ) as exc:
-                if isinstance(exc, TimeoutError) and contained_deadline:
-                    # The contained deadline serves only the read-only,
-                    # idempotent item-version lookup: a late answer cannot
-                    # corrupt state, so the pending id is retired (its late
-                    # result line is ignored) and the owned worker keeps
-                    # running for the retry. The retired id joins
-                    # ``late_awaits`` until its reply is observed or lost:
-                    # the worker's serial command loop may still be blocked
-                    # inside the native read, so new non-contained calls
-                    # refuse before writing instead of queueing behind it.
-                    # Every other operation and every transport failure
-                    # keeps the abort-on-uncertain policy.
+                if contained_deadline and isinstance(
+                    exc, (TimeoutError, asyncio.CancelledError)
+                ):
+                    # A contained deadline serves only read-only, idempotent
+                    # lookups: a late answer cannot corrupt state, so the
+                    # pending id retires and the owned worker keeps running
+                    # for the retry. This covers both this call's own
+                    # deadline and an outer ``wait_for`` cancelling the
+                    # call — stopping the worker there would leave one
+                    # attachment timeout stalling every later event poll
+                    # until restart. The retired id joins ``late_awaits``
+                    # until its reply is observed or lost: the worker's
+                    # serial command loop may still be blocked inside the
+                    # native read, so new non-contained calls refuse before
+                    # writing instead of queueing behind it. Every other
+                    # operation and every transport failure keeps the
+                    # abort-on-uncertain policy.
                     self.pending.pop(command, None)
-                    self.late_awaits.add(command)
+                    if not future.done() or future.cancelled():
+                        self.late_awaits.add(command)
+                    if isinstance(exc, TimeoutError):
+                        raise SessionError(
+                            "SimpleX native command outcome is uncertain"
+                        ) from None
+                    task = asyncio.current_task()
+                    if task is not None and task.cancelling():
+                        # The caller cancelled this call: containment must
+                        # not swallow the cancellation. The worker keeps
+                        # running and the late reply retires the id.
+                        raise
                     raise SessionError(
                         "SimpleX native command outcome is uncertain"
                     ) from None

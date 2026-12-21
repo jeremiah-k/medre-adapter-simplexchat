@@ -398,6 +398,50 @@ async def test_cancelled_call_terminates_native_owner(config, stub_sdk):
     await session.stop()
 
 
+async def test_outer_deadline_on_contained_call_keeps_the_owner(
+    config, stub_sdk, monkeypatch
+):
+    """An outer ``wait_for`` expiring a contained call must not stop the worker.
+
+    The attachment transfer path wraps its contained ``read_file`` lookup
+    in its own policy deadline, so the session observes the cancellation
+    as ``CancelledError`` rather than its own ``TimeoutError``. The
+    containment must treat both alike — retire the pending id and keep
+    the owned worker running — because stopping the owner there would
+    leave one attachment timeout stalling every later event poll until
+    restart. The caller's cancellation still propagates.
+    """
+    from conftest import wait_until
+
+    monkeypatch.setenv("STUB_ITEM_DELAY", "1.5")
+    session = SimplexChatSession(replace(config, command_timeout_seconds=5.0))
+    await session.start()
+    process = session.process
+    try:
+        call = asyncio.create_task(
+            session.call(
+                "item_versions",
+                chat_type="group",
+                chat_id=1,
+                item_id=5,
+                contained_deadline=True,
+            )
+        )
+        await wait_until(lambda: bool(session.pending))
+        # The outer deadline cancels the call mid-flight.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(call, timeout=0.2)
+        assert process.returncode is None
+        assert not session.failed
+        # The retired id waits out the worker's blocked native read; a
+        # late reply retires it and commands serve again.
+        assert session.late_awaits
+        await wait_until(lambda: not session.late_awaits)
+        assert await session.call("events") == []
+    finally:
+        await session.stop()
+
+
 @pytest.mark.skipif(
     __import__("sys").platform == "win32", reason="POSIX process-group ownership"
 )
