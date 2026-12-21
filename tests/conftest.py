@@ -365,6 +365,11 @@ class NativeSession:
         # late contained read outstanding.
         self.refuse_events = False
         self.fail_read = False
+        # A contained read that errors while its worker keeps running:
+        # the spill write lands after the caller's own cleanup, which is
+        # exactly the abandoned-read lifecycle the drain reclaims.
+        self.fail_read_with_late_spill = False
+        self.late_spill_writes: list[str] = []
         self.receive_calls = []
         self.read_calls = []
         # A hard-deleted history row: the store stops returning it, and a
@@ -491,6 +496,21 @@ class NativeSession:
         if op == "read_file":
             self.read_calls.append(args)
             if self.fail_read:
+                raise SessionError("native read failed")
+            if self.fail_read_with_late_spill:
+                # The real session keeps the retired id in ``late_awaits``
+                # until the reply lands; the late write precedes that
+                # reply, exactly as the worker's serial loop produces it.
+                command = "f" * 32
+                self.late_awaits.add(command)
+                loop = asyncio.get_running_loop()
+
+                def late_write() -> None:
+                    self.late_spill_writes.append(args["spill"])
+                    Path(args["spill"]).write_bytes(b"late-spill")
+                    self.late_awaits.discard(command)
+
+                loop.call_later(0.05, late_write)
                 raise SessionError("native read failed")
             payload = self.files_by_path.get(args["path"])
             if payload is None:

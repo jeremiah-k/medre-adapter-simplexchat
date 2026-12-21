@@ -254,6 +254,11 @@ class SimplexChatAdapter(AdapterContract):
         self.outbound_attachment_transfers = 0
         self.outbound_staged_swept = 0
         self._next_staged_sweep = 0.0
+        # Spill paths whose contained read abandoned them while the worker
+        # may still have been executing: re-unlinked every cycle until the
+        # session's late awaits retire, since the worker writes the spill
+        # before its late reply arrives.
+        self._spill_reclaims: set[str] = set()
 
     async def start(self, ctx: AdapterContext) -> None:
         if self.session is not None:
@@ -1346,6 +1351,19 @@ class SimplexChatAdapter(AdapterContract):
             return None
         return at_rest if owned else None
 
+    def _unlink_spills(self) -> None:
+        """Best-effort reclamation of spills a late worker write may create.
+
+        Each path was already unlinked by the caller's own cleanup; this
+        pass catches the write that landed afterwards. One unremovable
+        path must not stop event draining, so per-entry failures stay
+        local.
+        """
+        for spill in sorted(self._spill_reclaims):
+            try:
+                Path(spill).unlink(True)
+            except OSError:
+                pass
 
     async def _admit_invitation(
         self,
@@ -1545,10 +1563,17 @@ class SimplexChatAdapter(AdapterContract):
                 event, holder, provenance, f"permit acquisition: {exc}", discard
             )
         except TimeoutError:
+            # The contained read was retired, not answered: the worker can
+            # still be inside the native read and writes its spill before
+            # the late reply. The finally below cannot remove a file that
+            # does not exist yet, so the path joins the cycle's reclaim
+            # set until the session's late awaits retire.
+            self._spill_reclaims.add(str(spill))
             return self._defer_or_exhaust(
                 event, holder, provenance, "attachment transfer timed out", discard
             )
         except (SessionError, ValueError, OSError) as exc:
+            self._spill_reclaims.add(str(spill))
             return self._defer_or_exhaust(
                 event, holder, provenance, f"attachment read failed: {exc}", discard
             )
@@ -1688,6 +1713,14 @@ class SimplexChatAdapter(AdapterContract):
         admission_blocked = False
         while True:
             session.wake.clear()
+            if self._spill_reclaims:
+                # A timed-out contained read can still write its spill
+                # after this caller's own unlink: re-reclaim every cycle
+                # until the session's late awaits retire, which proves
+                # every abandoned read has landed or died.
+                await asyncio.to_thread(self._unlink_spills)
+                if not session.late_awaits:
+                    self._spill_reclaims.clear()
             try:
                 # The native queue drains every cycle, deferrals included:
                 # a head edit held for an unverified lookup must not stop
@@ -1700,6 +1733,12 @@ class SimplexChatAdapter(AdapterContract):
                     records = await session.call("events")
                     if not isinstance(records, list):
                         raise AdapterPermanentError("Malformed SimpleX event batch")
+                    # A successful poll only issues once no late await
+                    # remains: any spill a retired contained read wrote
+                    # has landed, and the cycle-top pass already removed
+                    # it — the reclaim set empties with the marker.
+                    if not session.late_awaits:
+                        self._spill_reclaims.clear()
                     # Every record carries its own resolution holder, so a
                     # retried record reuses its resolved edit while later
                     # edits resolve as separate revisions.
@@ -1774,9 +1813,7 @@ class SimplexChatAdapter(AdapterContract):
                     # attachment's bytes until the next restart. Contained
                     # calls only: a late await refuses non-contained work
                     # and the sweep must not queue behind the native read.
-                    self._next_staged_sweep = (
-                        time.monotonic() + _STAGED_SWEEP_SECONDS
-                    )
+                    self._next_staged_sweep = time.monotonic() + _STAGED_SWEEP_SECONDS
                     await self._sweep_staged_sends(session)
             except SessionUnavailable:
                 if (

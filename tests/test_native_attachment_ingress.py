@@ -371,6 +371,37 @@ async def test_deferred_read_refuses_the_poll_without_stopping_the_owner(tmp_pat
         await stopped(adapter)
 
 
+async def test_abandoned_read_reclaims_a_late_spill(tmp_path):
+    """A spill the late worker writes after its caller timed out is removed.
+
+    The caller unlinks the spill path when the contained read fails, but
+    the worker may still be inside the read and writes the spill before
+    its late reply. The drain re-reclaims abandoned spill paths each
+    cycle until the session's late awaits retire, so the bytes never
+    outlive the record that owned them.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    session.fail_read_with_late_spill = True
+    await started(adapter, ctx)
+    try:
+        at_rest = tmp_path / "state" / "attachments" / "rcv" / "37-7"
+        at_rest.parent.mkdir(parents=True, exist_ok=True)
+        at_rest.write_bytes(PAYLOAD)
+        session.files_by_path[str(at_rest)] = PAYLOAD
+        session.incoming_event(file_complete_event(37, path=str(at_rest)))
+        await wait_until(lambda: adapter.inbound_attachment_deferred >= 1)
+        # The abandoned read's late write lands, then the drain's
+        # reclamation pass removes it once the read retires.
+        await wait_until(
+            lambda: session.late_spill_writes
+            and all(not Path(spill).exists() for spill in session.late_spill_writes)
+        )
+        spill_dir = tmp_path / "state" / "attachments" / "spill"
+        assert not any(spill_dir.iterdir())
+    finally:
+        await stopped(adapter)
+
+
 async def test_transfer_acceptance_failure_stays_retryable_then_drops(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
     session.fail_receive = True
