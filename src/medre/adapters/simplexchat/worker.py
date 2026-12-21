@@ -257,6 +257,9 @@ async def read_file(
     helper with the completed item's crypto arguments; plain sources are
     read directly. Bytes never cross the RPC line — the reply reports only
     the measured size and the spill path the caller consumes and removes.
+    A gone-at-rest source reports the typed ``missing`` outcome so the
+    owner can terminate permanently; every other read failure reports
+    ``failed`` and stays the owner's transient classification.
     """
     del api
     if not isinstance(path, str) or not os.path.isabs(path):
@@ -265,6 +268,11 @@ async def read_file(
         raise ValueError("Invalid native spill path")
     if (file_key is None) != (file_nonce is None):
         raise ValueError("Invalid native file crypto scope")
+    if not os.path.exists(path):
+        # A gone-at-rest source is a typed verdict, not a read failure:
+        # the owner terminates it permanently instead of spending the
+        # bounded retry budget on a file that will not return.
+        return {"outcome": "missing"}
     try:
         if file_key is not None:
             from simplex_chat import core
@@ -275,9 +283,12 @@ async def read_file(
         else:
             data = await asyncio.to_thread(Path(path).read_bytes)
         await asyncio.to_thread(Path(spill).write_bytes, data)
+    except FileNotFoundError:
+        # The source vanished between the existence check and the read.
+        return {"outcome": "missing"}
     except Exception:
-        # A missing or unreadable at-rest file is a typed outcome the
-        # owner classifies; it must not surface as a failed command.
+        # An unreadable at-rest file is a typed outcome the owner
+        # classifies; it must not surface as a failed command.
         return {"outcome": "failed"}
     return {"outcome": "verified", "size": len(data)}
 

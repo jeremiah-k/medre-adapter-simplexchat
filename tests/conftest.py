@@ -450,7 +450,9 @@ class NativeSession:
                 raise SessionError("native read failed")
             payload = self.files_by_path.get(args["path"])
             if payload is None:
-                raise SessionError("missing native file")
+                # The worker's typed gone-at-rest verdict mirrors its
+                # existence check over the native file registry.
+                return {"outcome": "missing"}
             await asyncio.to_thread(Path(args["spill"]).write_bytes, payload)
             return {"outcome": "verified", "size": len(payload)}
         raise AssertionError(op)

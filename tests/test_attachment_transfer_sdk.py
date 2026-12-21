@@ -71,6 +71,31 @@ async def test_read_file_reads_plain_files_to_the_spill_path(tmp_path: Path):
     assert spill.read_bytes() == b"plain-bytes"
 
 
+async def test_read_file_reports_gone_sources_as_missing(tmp_path: Path, monkeypatch):
+    import simplex_chat.core as sdk_core
+
+    from medre.adapters.simplexchat.worker import read_file
+
+    async def fail_read(path, args):
+        raise AssertionError("chat_read_file dispatched for a gone source")
+
+    monkeypatch.setattr(sdk_core, "chat_read_file", fail_read)
+    assert await read_file(
+        FakeApi(),
+        path="/state/rcv/9-5",
+        spill=str(tmp_path / "spill.bin"),
+        file_key="AQ==",
+        file_nonce="Bg==",
+    ) == {"outcome": "missing"}
+    assert await read_file(
+        FakeApi(),
+        path=str(tmp_path / "gone.bin"),
+        spill=str(tmp_path / "spill.bin"),
+        file_key=None,
+        file_nonce=None,
+    ) == {"outcome": "missing"}
+
+
 async def test_read_file_decrypts_at_rest_sources_through_the_sdk(
     tmp_path: Path, monkeypatch
 ):
@@ -85,10 +110,12 @@ async def test_read_file_decrypts_at_rest_sources_through_the_sdk(
         return b"decrypted-bytes"
 
     monkeypatch.setattr(sdk_core, "chat_read_file", fake_read)
+    at_rest = tmp_path / "native.bin"
+    at_rest.write_bytes(b"encrypted-at-rest")
     spill = tmp_path / "spill.bin"
     result = await read_file(
         FakeApi(),
-        path="/state/rcv/9-5",
+        path=str(at_rest),
         spill=str(spill),
         file_key="AQ==",
         file_nonce="Bg==",

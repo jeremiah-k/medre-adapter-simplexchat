@@ -232,6 +232,26 @@ async def test_read_failure_exhausts_into_fetch_exhausted(tmp_path):
         await stopped(adapter)
 
 
+async def test_missing_at_rest_source_terminates_permanently(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    await started(adapter, ctx)
+    try:
+        session.incoming_event(
+            file_complete_event(
+                31, path=str(tmp_path / "state" / "attachments" / "31-7")
+            )
+        )
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, _, attachment = admitted_event(ctx)
+        assert attachment is None
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+        assert descriptor.unavailable_reason == "content_missing"
+        # Gone at source is terminal: one admission, no retry churn.
+        assert ctx.admit_inbound.await_count == 1
+    finally:
+        await stopped(adapter)
+
+
 async def test_transfer_acceptance_failure_stays_retryable_then_drops(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
     session.fail_receive = True
