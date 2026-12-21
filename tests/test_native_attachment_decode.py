@@ -37,9 +37,16 @@ def test_completed_file_row_decodes_as_message_file(tmp_path):
 
 
 def test_file_event_keeps_created_identity_and_projection(tmp_path):
-    event = run(completed_file(20, path=tmp_path / "rcv" / "20-7"))
+    row = completed_file(20, path=tmp_path / "rcv" / "20-7")
+    event = run(row)
     assert event.source_native_ref.native_message_id == "p1:user:1:group:1:item:20"
-    assert event.event_id == event.event_id  # stable value, no mutation below
+    # Two independent decodes of the same row agree on the event id — a
+    # decoder that minted a fresh id per decode would fail this — and a
+    # different native item yields a different one.
+    assert run(row).event_id == event.event_id
+    assert run(completed_file(21, path=tmp_path / "rcv" / "21-8")).event_id != (
+        event.event_id
+    )
     native = event.metadata.native.data["simplexchat"]
     projection = native["file"]
     assert projection == {
