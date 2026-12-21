@@ -601,6 +601,40 @@ async def test_start_sweep_keeps_a_source_still_at_snd_stored(tmp_path):
         await resumed.stop()
 
 
+async def test_start_sweep_keeps_a_constructor_seeded_snd_stored_source(tmp_path):
+    """Constructor-seeded version rows preserve the live CIFile status.
+
+    A file row present when ``NativeSession`` is constructed also seeds a
+    version entry; the lookup must still return the live row's CIFile so
+    ``sndStored`` retains the staged source instead of taking the
+    file-less release path.
+    """
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    session = NativeSession(
+        SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    )
+    adapter, ctx = resumable(tmp_path, seam, session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(media_result())
+        (call,) = session.sent_files
+        staging = Path(call["file_path"])
+    finally:
+        await adapter.stop()
+    seeded = NativeSession(
+        SimplexChatConfig("sx", chats=("group:1",), relay_prefix=""),
+        [sent_item(100, status="sndStored")],
+    )
+    resumed, resumed_ctx = resumable(tmp_path, seam, seeded)
+    await resumed.start(resumed_ctx)
+    try:
+        assert await asyncio.to_thread(os.path.exists, staging)
+        assert len(resumed.ledger.staged_handoffs()) == 1
+        assert resumed.outbound_staged_swept == 0
+    finally:
+        await resumed.stop()
+
+
 async def test_start_sweep_keeps_a_source_when_the_exact_read_is_unverified(
     tmp_path,
 ):
