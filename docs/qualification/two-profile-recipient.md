@@ -41,7 +41,7 @@ disagrees with the recorded send, when an observation attributes a peer
 outside the provisioning-time roster, when one native item is observed
 twice, when the admitted attachment bytes differ from the staged bytes,
 when an over-budget file is not refused descriptor-only, when the recorded
-transfer protocol is not the inline-SMP path, or when the record binds
+transfer protocol is not the native-XFTP path, or when the record binds
 another core, provider or SDK revision.
 Revisions are selected explicitly (`--core-commit`, `--provider-commit`);
 the harness refuses to run against a different installed core tree, a
@@ -112,8 +112,11 @@ storage path the configuration names must exist before `xftp-server start`.
 The XFTP address carries the base64 fingerprint with its padding retained,
 `xftp://<fingerprint>@127.0.0.1:<port>`.
 
+The image resolves to the pinned digest by default; export `XFTP_IMAGE`
+to override it for an intentional toolchain refresh.
+
 ```shell
-XFTP_IMAGE="$(docker image inspect simplexchat/xftp-server:latest --format '{{index .RepoDigests 0}}')"
+XFTP_IMAGE="${XFTP_IMAGE:-simplexchat/xftp-server@sha256:9096b5b6ebb5542dab3bc9762682df21c8bf6143473c4ac9499320361c6e45b8}"
 docker run -d --name medre-xftp-tier \
   --user 65534:65534 \
   --cap-drop ALL \
@@ -127,7 +130,8 @@ docker run -d --name medre-xftp-tier \
    && sed -i "s/^port = .*/port = 15225/" /etc/opt/simplex-xftp/file-server.ini \
    && exec xftp-server start +RTS -N -RTS'
 docker exec medre-xftp-tier cat /etc/opt/simplex-xftp/fingerprint
-# Save the resolved $XFTP_IMAGE digest privately with this campaign's run metadata.
+# The pinned digest is already the recorded provenance; an override is a
+# deliberate toolchain refresh and its digest is saved with the campaign.
 ```
 
 Pass the address as `MEDRE_SIMPLEX_TIER_XFTP_SERVER`.
@@ -141,9 +145,15 @@ MEDRE_SIMPLEX_TIER_PROVIDER_COMMIT="$PROVIDER_COMMIT" \
 MEDRE_SIMPLEX_TIER_ROOT=/private/campaign-root \
   python -m pytest tests/test_two_profile_recipient.py -m live \
   --junitxml=/private/campaign-root/junit.xml
-# After the campaign and its evidence collection finish:
-docker rm -f -v medre-smp-tier medre-xftp-tier
+# After the campaign and its evidence collection finish, tear both
+# containers down and record the removal beside the run:
+docker rm -f -v medre-smp-tier medre-xftp-tier \
+  | tee "$MEDRE_SIMPLEX_TIER_ROOT/teardown.txt"
 ```
+
+The teardown record names each removed container and its volume flag,
+so a retained verdict always has a matching disposable-server teardown
+and no campaign container can outlive its evidence unnoticed.
 
 The test prints a unique private `run-*/verdict.json` location. A second,
 failed campaign cannot silently inherit a previous success at a shared path.
