@@ -199,6 +199,43 @@ def exclusion_retained(settings: SimpleNamespace):
     return _hold()
 
 
+def test_staged_send_sources_are_declared_required(tmp_path):
+    """An accepted handoff whose native item still sits in ``sndStored``
+    keeps its background sender reading the staged source after restore,
+    and the accepted ledger entry bars resubmission — so the capture must
+    select the source beside the ledgers that pin it."""
+    root, settings = _stopped_state(tmp_path)
+    staged = _write(root / "attachments" / "snd" / "cafe" / "report.bin", b"staged")
+    coverage = declaration().coverage(settings, adapter_id="main")
+    source = next(item for item in coverage.files if item.path == staged)
+    assert source.presence == "required"
+    assert source.role == "adapter_ledger"
+    assert source.format == "opaque"
+
+
+def test_absent_or_empty_staging_declares_only_profile_files(tmp_path):
+    root, settings = _stopped_state(tmp_path)
+    (root / "attachments" / "snd" / "empty").mkdir(parents=True)
+    coverage = declaration().coverage(settings, adapter_id="main")
+    assert len(coverage.files) == 6
+
+
+def test_capture_selects_a_staged_source_beside_the_profile(tmp_path):
+    root, settings = _stopped_state(tmp_path)
+    _write(root / "attachments" / "snd" / "beef" / "photo.bin", b"staged")
+    coverage = declaration().coverage(settings, adapter_id="main")
+    core = declared(
+        provider="core",
+        adapter_id="core",
+        files=(DeclaredFile(root / "medre.sqlite", "core_sqlite", "sqlite"),),
+    )
+    built = plan_from_coverages(root, [core, coverage])
+    snapshot = tmp_path / "snapshot"
+    create_stopped_snapshot(root, snapshot, built.entries, runtime_stopped=True)
+    captured = snapshot / "files" / "attachments" / "snd" / "beef" / "photo.bin"
+    assert captured.read_bytes() == b"staged"
+
+
 def test_encrypted_profile_cannot_be_omitted_from_a_successful_capture_plan(tmp_path):
     """An encrypted profile cannot silently discard identity and handoff journals."""
     from medre.maintenance.stopped_declare import StoppedPlanError

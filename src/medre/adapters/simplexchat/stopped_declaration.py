@@ -31,7 +31,15 @@ class SimplexChatStoppedState:
     provider = "simplexchat"
 
     def coverage(self, config: object, *, adapter_id: str) -> ProviderCoverage:
-        """Declare every identity-bearing file of the configured profile."""
+        """Declare every identity-bearing file of the configured profile.
+
+        Staged outbound sources are declared as required files beside the
+        ledgers that pin them: an accepted handoff whose native item still
+        sits in ``sndStored`` keeps its background sender reading the
+        staged file after restore, while the accepted ledger entry bars
+        resubmission — a capture without the source would restore a
+        profile that can neither finish that transfer nor send again.
+        """
         prefix = getattr(config, "database_prefix", "")
         state_dir = getattr(config, "state_dir", "")
         if not prefix or not state_dir:
@@ -93,10 +101,32 @@ class SimplexChatStoppedState:
                 purpose="native chat database (profile, contacts, groups)",
             ),
         ]
+        # Staged outbound sources live one private directory per send under
+        # attachments/snd; each existing source is required capture state.
+        # Enumeration is truthful, not cached: a directory that cannot be
+        # listed must refuse capture loudly instead of silently omitting a
+        # source an accepted handoff still reads.
+        staged_root = Path(state_dir) / "attachments" / "snd"
+        if staged_root.is_dir():
+            for group in sorted(staged_root.iterdir()):
+                if not group.is_dir():
+                    continue
+                for source in sorted(group.iterdir()):
+                    if source.is_file():
+                        files.append(
+                            DeclaredFile(
+                                source,
+                                "adapter_ledger",
+                                "opaque",
+                                purpose="staged outbound source native "
+                                "processing still reads for an accepted handoff",
+                            )
+                        )
         notes = [
             "copied guard bytes never establish a live lock after restore; "
             "the next owner re-fences through the same inode",
-            "another host with the same native profile cannot be excluded " "locally",
+            "another host with the same native profile cannot be excluded locally",
+            "receive and spill attachment scratch is disposable and is never selected",
         ]
         if getattr(config, "native_cache_dir", ""):
             notes.append(
