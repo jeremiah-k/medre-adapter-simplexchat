@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import shutil
 import time
 from collections.abc import Callable, Mapping
@@ -253,6 +254,28 @@ def _staged_filename(descriptor_name: str | None) -> str:
     name = descriptor_name.replace("\\", "/").rsplit("/", 1)[-1]
     name = "".join(c if c.isalnum() or c in " .-_" else "_" for c in name)
     return name.strip(" ._")[:120] or "attachment.bin"
+
+
+def _write_durable(path: Path, data: bytes) -> None:
+    """Write *data* and flush it and its directory entries to storage.
+
+    The staged source outlives the send: the native sender stores the
+    path and reads the file from its background transfer worker, and an
+    accepted handoff bars resubmission, so the staged bytes must survive
+    a host crash the same way the accepted native state does. The file's
+    contents and the entries that name it are synchronized before the
+    path is recorded or handed to the native send.
+    """
+    with open(path, "wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+    for directory in (path.parent, path.parent.parent):
+        descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 class SimplexChatAdapter(AdapterContract):
@@ -2400,6 +2423,11 @@ class SimplexChatAdapter(AdapterContract):
         filename to the recipient instead of an opaque UUID. The file
         outlives the handoff until the start sweep proves native
         ownership passed; a failed write removes its own partial file.
+        The staged bytes and the entries that name them are synchronized
+        before the path is recorded: native acceptance is durable the
+        moment the send returns and the accepted handoff never
+        resubmits, so unsynchronized staging would let a crash restart
+        the transfer against a missing or truncated source.
         """
         root = Path(self.config.state_dir) / "attachments" / "snd" / uuid4().hex
         staging = root / _staged_filename(filename)
@@ -2410,7 +2438,7 @@ class SimplexChatAdapter(AdapterContract):
             )
             inflight.append(mkdir)
             await asyncio.shield(mkdir)
-            write = asyncio.create_task(asyncio.to_thread(staging.write_bytes, data))
+            write = asyncio.create_task(asyncio.to_thread(_write_durable, staging, data))
             inflight.append(write)
             await asyncio.shield(write)
         except BaseException:

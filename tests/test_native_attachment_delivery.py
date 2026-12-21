@@ -31,7 +31,12 @@ from medre.core.events.metadata import EventMetadata
 from medre.core.ingress.content import StoredAttachmentContent
 from medre.core.rendering.renderer import RenderingContext, RenderingResult
 
-from medre.adapters.simplexchat.adapter import SimplexChatAdapter, validate_payload
+from medre.adapters.simplexchat import adapter as adapter_module
+from medre.adapters.simplexchat.adapter import (
+    SimplexChatAdapter,
+    _write_durable,
+    validate_payload,
+)
 from medre.adapters.simplexchat.codec import SimplexChatCodec
 from medre.adapters.simplexchat.config import SimplexChatConfig
 from medre.adapters.simplexchat.fake import FakeSimplexChatAdapter
@@ -113,6 +118,45 @@ def media_result(**payload):
             **payload,
         },
     )
+
+
+async def test_staging_synchronizes_bytes_and_directory_entries(
+    tmp_path, monkeypatch
+):
+    """The staged source is synchronized before the send can record it.
+
+    Native acceptance is durable the moment the send returns and an
+    accepted handoff never resubmits, so the staged bytes must reach
+    storage — file contents and the directory entries that name them —
+    before the path is recorded or submitted.
+    """
+    prefix = tmp_path / "profile"
+    prefix.with_name("profile_chat.db").touch()
+    config = SimplexChatConfig(
+        "sx",
+        database_prefix=str(prefix),
+        state_dir=str(tmp_path / "state"),
+        chats=("group:1",),
+        relay_prefix="",
+    )
+    adapter = SimplexChatAdapter(config)
+    synced: list[int] = []
+    real_fsync = os.fsync
+
+    def recording_fsync(fd):
+        synced.append(fd)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(
+        "medre.adapters.simplexchat.adapter.os.fsync", recording_fsync
+    )
+    staged = await adapter._stage_attachment(b"staged-bytes", "report.bin")
+    monkeypatch.undo()
+    assert staged.name == "report.bin"
+    assert staged.read_bytes() == b"staged-bytes"
+    # The file plus the private staging directory and its snd parent that
+    # carry the new entries were each synchronized.
+    assert len(synced) >= 3
 
 
 def live_adapter(tmp_path, seam=None, session=None):
@@ -511,7 +555,7 @@ async def test_cancelled_staging_waits_for_in_flight_file_operation(
     release = threading.Event()
     finished = threading.Event()
     real_mkdir = Path.mkdir
-    real_write = Path.write_bytes
+    real_write_durable = _write_durable
     real_to_thread = asyncio.to_thread
 
     async def immediate_cleanup(func, *args):
@@ -530,16 +574,16 @@ async def test_cancelled_staging_waits_for_in_flight_file_operation(
                 finished.set()
         return real_mkdir(self, *args, **kwargs)
 
-    def gated_write(self, data):
+    def gated_write(path, data):
         started.set()
         assert release.wait(5)
         try:
-            return real_write(self, data)
+            return real_write_durable(path, data)
         finally:
             finished.set()
 
     monkeypatch.setattr(Path, "mkdir", gated_mkdir)
-    monkeypatch.setattr(Path, "write_bytes", gated_write)
+    monkeypatch.setattr(adapter_module, "_write_durable", gated_write)
     # Run the cleanup removal inline so the old ordering (removal before the
     # blocked worker lands) deterministically completes while the barrier is
     # held; the fixed ordering still cannot reach it until the worker drains.
