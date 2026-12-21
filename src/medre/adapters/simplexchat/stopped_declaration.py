@@ -140,6 +140,21 @@ class SimplexChatStoppedState:
             notes=notes,
         )
 
+    def resolve_coverage(self, config: object, *, adapter_id: str) -> ProviderCoverage:
+        """Re-enumerate coverage while the capture guard is retained.
+
+        The core direct-capture flow retains this adapter's flock guard
+        before calling the resolver, so this enumeration runs while the
+        guard excludes any local owner for the whole capture: a send
+        accepted between a preview enumeration and the exclusion could
+        otherwise stage a source the selected files never name. The
+        supported-exclusion refusals (a missing ``database_prefix``) are
+        this method's own ``ValueError`` — the same CLI refusal the
+        preview-based unsupported verdict produced, from the exclusion
+        seam instead.
+        """
+        return self.coverage(config, adapter_id=adapter_id)
+
     def local_exclusion(self, config: object, *, adapter_id: str) -> LocalExclusion:
         """Reuse this adapter's own flock guard; never create or seize it.
 

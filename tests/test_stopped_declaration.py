@@ -199,6 +199,36 @@ def exclusion_retained(settings: SimpleNamespace):
     return _hold()
 
 
+def test_declaration_satisfies_the_core_resolver_seam():
+    from medre.maintenance.stopped_declare import NativeStateResolver
+
+    assert isinstance(declaration(), NativeStateResolver)
+
+
+def test_resolve_coverage_delegates_enumeration_under_the_retained_guard(tmp_path):
+    """Resolution is the coverage enumeration under the adapter's own flock.
+
+    The core direct-capture flow retains the provider's local exclusion
+    before calling the resolver, so staged-source enumeration runs while
+    the guard is held: a send accepted between enumeration and exclusion
+    can no longer miss its staged source. The delegation must therefore
+    work while the flock is retained and return the same truthful
+    coverage the configuration-only path declares.
+    """
+    root, settings = _stopped_state(tmp_path)
+    staged = _write(root / "attachments" / "snd" / "cafe" / "report.bin", b"staged")
+    resolved = declaration()
+    with exclusion_retained(settings):
+        coverage = resolved.resolve_coverage(settings, adapter_id="main")
+    assert coverage.provider == "simplexchat"
+    assert coverage.adapter_id == "main"
+    assert coverage.state_class == "file_backed"
+    assert staged in {item.path for item in coverage.files}
+    assert len(coverage.files) == 7
+    # The delegation is the same enumeration the preview declares.
+    assert resolved.coverage(settings, adapter_id="main").files == coverage.files
+
+
 def test_staged_send_sources_are_declared_required(tmp_path):
     """An accepted handoff whose native item still sits in ``sndStored``
     keeps its background sender reading the staged source after restore,
