@@ -232,3 +232,57 @@ async def test_read_file_decrypts_at_rest_sources_through_the_sdk(
     assert result == {"outcome": "verified", "size": 15}
     assert calls["args"][1] == {"fileKey": "AQ==", "fileNonce": "Bg=="}
     assert spill.read_bytes() == b"decrypted-bytes"
+
+
+async def test_read_file_bounds_the_encrypted_whole_decrypt_by_the_at_rest_size(
+    tmp_path: Path, monkeypatch
+):
+    """A source whose plaintext must exceed the cap never decrypts.
+
+    CryptoFile's at-rest size is the plaintext plus exactly its trailing
+    16-byte auth tag, so a file larger than ``cap + 16`` proves the
+    helper's whole-decrypt allocation would overshoot the cap before it
+    starts. The read reports the derived plaintext size instead — the
+    caller's existing oversize verdict consumes it — and the worker never
+    holds the full plaintext a lying declared size advertised away. A
+    source at the boundary still decrypts, bounded by the cap.
+    """
+    import simplex_chat.core as sdk_core
+
+    from medre.adapters.simplexchat.worker import read_file
+
+    calls = {}
+
+    async def fake_read(path, args):
+        calls["args"] = (path, args)
+        return b"q" * 1024
+
+    monkeypatch.setattr(sdk_core, "chat_read_file", fake_read)
+    spill = tmp_path / "spill.bin"
+    oversized = tmp_path / "oversized.bin"
+    oversized.write_bytes(b"z" * (1024 + 17))  # plaintext 1025 > cap 1024
+    result = await read_file(
+        FakeApi(),
+        path=str(oversized),
+        spill=str(spill),
+        file_key="AQ==",
+        file_nonce="Bg==",
+        cap=1024,
+    )
+    assert result == {"outcome": "verified", "size": 1025}
+    assert "args" not in calls  # the helper never allocated
+    assert not spill.exists()
+    # At the exact boundary the plaintext is cap-sized: the decrypt runs.
+    bounded = tmp_path / "bounded.bin"
+    bounded.write_bytes(b"z" * (1024 + 16))
+    result = await read_file(
+        FakeApi(),
+        path=str(bounded),
+        spill=str(spill),
+        file_key="AQ==",
+        file_nonce="Bg==",
+        cap=1024,
+    )
+    assert result == {"outcome": "verified", "size": 1024}
+    assert calls["args"][1] == {"fileKey": "AQ==", "fileNonce": "Bg=="}
+    assert spill.read_bytes() == b"q" * 1024

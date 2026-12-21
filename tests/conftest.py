@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -453,6 +454,20 @@ class NativeSession:
                 # The worker's typed gone-at-rest verdict mirrors its
                 # existence check over the native file registry.
                 return {"outcome": "missing"}
+            if args.get("file_key") is not None:
+                # The worker measures an encrypted source before the
+                # helper's whole-decrypt: the at-rest size is the
+                # plaintext plus exactly the trailing auth tag, so a
+                # source whose plaintext must exceed the cap reports the
+                # bound without ever decrypting.
+                try:
+                    at_rest = await asyncio.to_thread(
+                        os.path.getsize, args["path"]
+                    )
+                except OSError:
+                    at_rest = None
+                if at_rest is not None and at_rest - 16 > args["cap"]:
+                    return {"outcome": "verified", "size": at_rest - 16}
             # The worker caps its read one byte past the policy cap.
             payload = payload[: args["cap"] + 1]
             await asyncio.to_thread(Path(args["spill"]).write_bytes, payload)

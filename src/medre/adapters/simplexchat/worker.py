@@ -208,6 +208,13 @@ def _native_file_well_formed(file: Any) -> bool:
     return isinstance(status, dict) and isinstance(status.get("type"), str)
 
 
+# CryptoFile's at-rest layout ends in one auth tag (simplexmq
+# ``Crypto/File.hs`` readFile splits off ``authTagSize``), and the
+# secretBox stream beneath adds no padding, so the file size minus this
+# tag is exactly the plaintext size the read would decrypt.
+_AT_REST_AUTH_TAG_BYTES = 16
+
+
 async def receive_file(api: Any, *, file_id: int, destination: str) -> dict[str, Any]:
     """Accept one native file transfer into a controlled destination path.
 
@@ -290,6 +297,20 @@ async def read_file(
         return {"outcome": "missing"}
     try:
         if file_key is not None:
+            # The SDK helper decrypts whole — the pinned ``chatReadFile``
+            # reads the entire CryptoFile before returning — so the slice
+            # below bounds only what this worker keeps, never what the
+            # helper allocates. The at-rest size is the plaintext plus
+            # exactly the trailing auth tag, so it bounds that
+            # allocation: a source whose plaintext must exceed the cap is
+            # measured here and never decrypts, and a smaller one
+            # allocates at most the cap inside the helper.
+            at_rest = await asyncio.to_thread(os.path.getsize, path)
+            if at_rest > cap + _AT_REST_AUTH_TAG_BYTES:
+                return {
+                    "outcome": "verified",
+                    "size": at_rest - _AT_REST_AUTH_TAG_BYTES,
+                }
             from simplex_chat import core
 
             data = await core.chat_read_file(

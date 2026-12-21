@@ -278,6 +278,40 @@ async def test_lying_declared_size_admits_oversized_from_the_capped_read(tmp_pat
         await stopped(adapter)
 
 
+async def test_lying_encrypted_source_admits_oversized_without_a_read(tmp_path):
+    """A completed encrypted source bigger than its declaration never decrypts.
+
+    The worker measures the at-rest size before the SDK helper's
+    whole-decrypt: CryptoFile's at-rest size is the plaintext plus
+    exactly its trailing auth tag, so a 64-byte declaration riding a
+    multi-kilobyte source reports the bound, the existing oversize
+    verdict consumes the record, and no full plaintext ever allocates.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    at_rest = tmp_path / "state" / "attachments" / "rcv" / "35-7"
+    at_rest.parent.mkdir(parents=True, exist_ok=True)
+    at_rest.write_bytes(b"?" * (4 * 1024))  # plaintext 4080 > cap 1024
+    session.files_by_path[str(at_rest)] = b"?" * (4 * 1024)
+    crypto = {"fileKey": "AQ==", "fileNonce": "Bg=="}
+    await started(adapter, ctx)
+    try:
+        session.incoming_event(
+            file_complete_event(35, path=str(at_rest), crypto=crypto)
+        )
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, _, attachment = admitted_event(ctx)
+        assert attachment is None
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+        assert descriptor.unavailable_reason == "oversized"
+        # The read call carried the crypto scope, and the oversized
+        # admission consumed the record: the at-rest copy does not
+        # outlive it.
+        assert session.read_calls[0]["file_key"] == "AQ=="
+        await wait_until(lambda: not at_rest.exists())
+    finally:
+        await stopped(adapter)
+
+
 async def test_transfer_acceptance_failure_stays_retryable_then_drops(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
     session.fail_receive = True
