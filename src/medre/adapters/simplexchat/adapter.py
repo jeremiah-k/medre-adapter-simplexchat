@@ -240,20 +240,37 @@ async def _release_after_read(
         await permit_cm.__aexit__(None, None, None)
 
 
+def _truncate_utf8(name: str, limit: int) -> str:
+    """Cut *name* to at most *limit* UTF-8 bytes on a character boundary."""
+    encoded = name.encode("utf-8")
+    if len(encoded) <= limit:
+        return name
+    return encoded[:limit].decode("utf-8", errors="ignore")
+
+
+_STAGED_BASENAME_MAX_BYTES = 200
+
+
 def _staged_filename(descriptor_name: str | None) -> str:
     """Sanitize one descriptor filename into the staged basename.
 
     The pinned sender derives the recipient-visible name from the staged
     path's final component (``takeFileName``), so the basename must carry
     the descriptor's name without path separators or control characters.
-    A retained descriptor may omit its filename; the native send still
-    needs a basename, so absent or empty names take the stable fallback.
+    Filesystem components bound names by encoded bytes (255 on common
+    systems), not characters, so the sanitized name is truncated at a
+    character boundary inside that byte budget — a name the descriptor
+    legitimately carried cannot make staging fail with ``ENAMETOOLONG``
+    and pin every retry of the send. A retained descriptor may omit its
+    filename; the native send still needs a basename, so absent or empty
+    names take the stable fallback.
     """
     if not descriptor_name:
         return "attachment.bin"
     name = descriptor_name.replace("\\", "/").rsplit("/", 1)[-1]
     name = "".join(c if c.isalnum() or c in " .-_" else "_" for c in name)
-    return name.strip(" ._")[:120] or "attachment.bin"
+    name = _truncate_utf8(name.strip(" ._"), _STAGED_BASENAME_MAX_BYTES)
+    return name.strip(" ._") or "attachment.bin"
 
 
 def _write_durable(path: Path, data: bytes) -> None:

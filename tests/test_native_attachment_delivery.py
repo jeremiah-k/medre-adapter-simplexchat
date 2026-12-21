@@ -34,6 +34,7 @@ from medre.core.rendering.renderer import RenderingContext, RenderingResult
 from medre.adapters.simplexchat import adapter as adapter_module
 from medre.adapters.simplexchat.adapter import (
     SimplexChatAdapter,
+    _staged_filename,
     _write_durable,
     validate_payload,
 )
@@ -157,6 +158,24 @@ async def test_staging_synchronizes_bytes_and_directory_entries(
     # The file plus the private staging directory and its snd parent that
     # carry the new entries were each synchronized.
     assert len(synced) >= 3
+
+
+def test_staged_basename_is_bounded_by_encoded_bytes():
+    """Staging bounds the basename by encoded bytes, not characters.
+
+    Filesystem components bound names by bytes (255 on common systems):
+    a descriptor name whose UTF-8 form exceeds the staging budget is
+    truncated at a character boundary, so staging cannot fail with
+    ENAMETOOLONG and pin every retry of the send. The empty-name
+    fallback is preserved.
+    """
+    name = _staged_filename("冷" * 100)
+    encoded = name.encode("utf-8")
+    assert 0 < len(encoded) <= 200
+    assert name != "attachment.bin"
+    assert _staged_filename("x" * 400).encode("utf-8") == b"x" * 200
+    assert _staged_filename("") == "attachment.bin"
+    assert _staged_filename(None) == "attachment.bin"
 
 
 def live_adapter(tmp_path, seam=None, session=None):
