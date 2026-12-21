@@ -751,6 +751,32 @@ async def test_native_read_permit_releases_after_the_late_awaits_retire():
             read_task.set_result(None)
         await asyncio.wait_for(reaper, 2)
 
+    # The retirement wait is independent of read completion: a finished
+    # read whose late await has not retired yet still holds the permit,
+    # and only the await's retirement releases it.
+    done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    lingering = SimpleNamespace(
+        late_awaits={"late"}, failed=False, process=None, wake=asyncio.Event()
+    )
+    seam_mid = attachment_seam(transfer_timeout_seconds=0.05)
+    permit_cm_mid = seam_mid.permits.acquire()
+    await permit_cm_mid.__aenter__()
+    reaper_mid = asyncio.ensure_future(
+        _release_after_native_read(done, permit_cm_mid, lingering)
+    )
+    try:
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam_mid.permits.acquire():
+                pass
+        lingering.late_awaits.clear()
+        await asyncio.wait_for(reaper_mid, 2)
+        async with seam_mid.permits.acquire():
+            pass
+    finally:
+        lingering.late_awaits.clear()
+        await asyncio.wait_for(reaper_mid, 2)
+
     # A confirmed-dead worker releases without waiting for retirement.
     dead = SimpleNamespace(
         late_awaits={"stuck"}, failed=True, process=None, wake=asyncio.Event()
