@@ -21,6 +21,7 @@ from conftest import (
     context_with,
     item,
     stored_content_stub,
+    wait_until,
 )
 from medre.core.contracts.adapter import AdapterPermanentError, AdapterSendError
 from medre.core.events.attachments import ATTACHMENT_PAYLOAD_KEY

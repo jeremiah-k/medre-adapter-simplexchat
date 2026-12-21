@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -163,6 +164,10 @@ class _EditResolution:
 # during the retries, and the bound keeps a lookup that never verifies
 # from deferring the records behind the edit without end.
 _UNVERIFIED_EDIT_DEFERRAL_LIMIT = 16
+# Idle cycles between bounded staged-source sweeps during operation: the
+# start sweep reclaims after restart discovery, and this cadence reclaims
+# completed sends without waiting for the next restart.
+_STAGED_SWEEP_SECONDS = 60.0
 # The combined live-admission buffer's record bound. The native queue
 # bounds its own memory at the same record count; the adapter's drain can
 # outrun that guard, so the combined pending buffer carries the bound
@@ -248,6 +253,7 @@ class SimplexChatAdapter(AdapterContract):
         self.inbound_attachment_deferred = 0
         self.outbound_attachment_transfers = 0
         self.outbound_staged_swept = 0
+        self._next_staged_sweep = 0.0
 
     async def start(self, ctx: AdapterContext) -> None:
         if self.session is not None:
@@ -563,6 +569,9 @@ class SimplexChatAdapter(AdapterContract):
             # history, and one inconclusive page read keeps a file for the
             # next start.
             await self._sweep_staged_sends(session)
+            # The start sweep owns the first reclaim; the run loop's idle
+            # cycles continue from here on the bounded cadence.
+            self._next_staged_sweep = time.monotonic() + _STAGED_SWEEP_SECONDS
             self._health_active = True
             self._set_state("healthy")
             self.task = asyncio.create_task(self._run())
@@ -1725,6 +1734,21 @@ class SimplexChatAdapter(AdapterContract):
                     admission_blocked = False
                 if not pending:
                     self._set_state("healthy", epoch=epoch)
+                if (
+                    not pending
+                    and not session.late_awaits
+                    and time.monotonic() >= self._next_staged_sweep
+                ):
+                    # Idle cycle: one bounded pass over the staged sends,
+                    # so completed media transfers reclaim their sources
+                    # during operation instead of holding every outgoing
+                    # attachment's bytes until the next restart. Contained
+                    # calls only: a late await refuses non-contained work
+                    # and the sweep must not queue behind the native read.
+                    self._next_staged_sweep = (
+                        time.monotonic() + _STAGED_SWEEP_SECONDS
+                    )
+                    await self._sweep_staged_sends(session)
             except (SessionError, AdapterPermanentError):
                 self._set_state("failed", epoch=epoch)
                 await session.stop()
