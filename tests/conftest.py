@@ -453,6 +453,8 @@ class NativeSession:
                 # The worker's typed gone-at-rest verdict mirrors its
                 # existence check over the native file registry.
                 return {"outcome": "missing"}
+            # The worker caps its read one byte past the policy cap.
+            payload = payload[: args["cap"] + 1]
             await asyncio.to_thread(Path(args["spill"]).write_bytes, payload)
             return {"outcome": "verified", "size": len(payload)}
         raise AssertionError(op)

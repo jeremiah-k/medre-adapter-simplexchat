@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -250,6 +251,7 @@ async def read_file(
     spill: str,
     file_key: str | None = None,
     file_nonce: str | None = None,
+    cap: int,
 ) -> dict[str, Any]:
     """Read one completed native file's plaintext bytes to a spill path.
 
@@ -257,7 +259,12 @@ async def read_file(
     helper with the completed item's crypto arguments; plain sources are
     read directly. Bytes never cross the RPC line — the reply reports only
     the measured size and the spill path the caller consumes and removes.
-    A gone-at-rest source reports the typed ``missing`` outcome so the
+    The read is bounded one byte past *cap*: an at-rest file larger than
+    the policy cap moves at most that window through the spill, so a
+    lying declared size cannot walk the whole file across the worker
+    (at-rest encrypted sources still decrypt whole inside the SDK helper;
+    the bound covers everything the worker retains or spills). A
+    gone-at-rest source reports the typed ``missing`` outcome so the
     owner can terminate permanently; every other read failure reports
     ``failed`` and stays the owner's transient classification.
     """
@@ -268,6 +275,8 @@ async def read_file(
         raise ValueError("Invalid native spill path")
     if (file_key is None) != (file_nonce is None):
         raise ValueError("Invalid native file crypto scope")
+    if type(cap) is not int or cap <= 0:
+        raise ValueError("Invalid native file read cap")
     if not os.path.exists(path):
         # A gone-at-rest source is a typed verdict, not a read failure:
         # the owner terminates it permanently instead of spending the
@@ -280,8 +289,10 @@ async def read_file(
             data = await core.chat_read_file(
                 path, {"fileKey": file_key, "fileNonce": file_nonce}
             )
+            data = data[: cap + 1]
         else:
-            data = await asyncio.to_thread(Path(path).read_bytes)
+            with open(path, "rb") as file:
+                data = file.read(cap + 1)
         await asyncio.to_thread(Path(spill).write_bytes, data)
     except FileNotFoundError:
         # The source vanished between the existence check and the read.
@@ -461,6 +472,164 @@ def emit(**data: Any) -> None:
     print("SXRPC " + json.dumps(data, separators=(",", ":")), flush=True)
 
 
+@dataclass
+class WorkerRuntime:
+    """Mutable worker-loop state shared by the command dispatch and the drain."""
+
+    queue: NativeEvents
+    settings: dict[str, Any]
+    connected: bool = False
+    secondary: bool = False
+
+
+async def run_command(
+    api: Any, runtime: WorkerRuntime, user: Any, command: dict[str, Any]
+) -> object:
+    """Execute one decoded native command and return its reply payload.
+
+    The dispatch is the worker's whole native surface: every operation
+    validates its arguments here before the loop reports the reply, so a
+    malformed or unsupported command fails its own result line instead of
+    the worker.
+    """
+    operation, args = command["op"], command.get("args", {})
+    if operation == "start":
+        if runtime.secondary:
+            await api.send_chat_cmd("/_stop")
+            runtime.secondary = False
+        await api.start_chat()
+        return True
+    if operation == "history":
+        return await chat_history_page(
+            api,
+            chat_type=args["chat_type"],
+            chat_id=args["chat_id"],
+            before=args.get("before"),
+            count=args.get("count", 64),
+        )
+    if operation == "file_status":
+        # One staged-source probe: the same bounded page read as history,
+        # but legitimate after reception started — the owner's sweep runs
+        # once per start to verify a sent item's transfer state.
+        return await chat_history_page(
+            api,
+            chat_type=args["chat_type"],
+            chat_id=args["chat_id"],
+            before=args["before"],
+            count=args.get("count", 64),
+        )
+    if operation == "events":
+        result: object = runtime.queue.take()
+        if runtime.queue.records:
+            emit(kind="wake")
+        return result
+    if operation == "connection_status":
+        return runtime.connected
+    if operation == "quote_target":
+        return await quote_target_available(
+            api,
+            user_id=runtime.settings["user_id"],
+            chat_type=args["chat_type"],
+            chat_id=args["chat_id"],
+            item_id=args["item_id"],
+        )
+    if operation == "item_versions":
+        return await chat_item_versions(
+            api,
+            user_id=runtime.settings["user_id"],
+            chat_type=args["chat_type"],
+            chat_id=args["chat_id"],
+            item_id=args["item_id"],
+        )
+    if operation == "receive_file":
+        return await receive_file(
+            api,
+            file_id=args["file_id"],
+            destination=args["destination"],
+        )
+    if operation == "read_file":
+        return await read_file(
+            api,
+            path=args["path"],
+            spill=args["spill"],
+            file_key=args.get("file_key"),
+            file_nonce=args.get("file_nonce"),
+            cap=args["cap"],
+        )
+    if operation == "send":
+        quote = args.get("quoted_item_id")
+        if quote is not None and (
+            type(quote) is not int or not 1 <= quote <= 2**63 - 1
+        ):
+            raise ValueError("Invalid native quoted item identity")
+        composed: dict[str, Any] = {
+            "msgContent": {"type": "text", "text": args["text"]},
+            "mentions": {},
+        }
+        if quote is not None:
+            composed["quotedItemId"] = quote
+        file_path = args.get("file_path")
+        if file_path is not None:
+            # Files are sent as part of the message: the
+            # staged file rides ComposedMessage.fileSource
+            # and the caption rides msgContent.
+            if not isinstance(file_path, str) or not os.path.isabs(file_path):
+                raise ValueError("Invalid native file source")
+            composed["msgContent"] = {
+                "type": "file",
+                "text": args["text"],
+            }
+            composed["fileSource"] = {"filePath": file_path}
+        return await api.api_send_messages(
+            {"chatType": args["chat_type"], "chatId": args["chat_id"]},
+            [cast("T.ComposedMessage", composed)],
+        )
+    if operation == "groups":
+        return await api.api_list_groups(user["userId"])
+    if operation == "contacts":
+        return await api.api_list_contacts(user["userId"])
+    if operation == "new_group":
+        return await api.api_new_group(
+            user["userId"],
+            {"displayName": args["name"], "fullName": ""},
+        )
+    if operation == "accept_group":
+        return await api.api_join_group(args["group_id"])
+    if operation == "join":
+        runtime.connected = False
+        return await api.api_connect_active_user(args["link"])
+    if operation == "create_address":
+        user_id = user["userId"]
+        created = await api.api_get_user_address(user_id) is None
+        if created:
+            await api.api_create_user_address(user_id)
+        # acceptIncognito controls the accepting bot's profile,
+        # not admission of an incognito remote peer.
+        await api.api_set_address_settings(
+            user_id,
+            {
+                "businessAddress": False,
+                "autoAccept": {"acceptIncognito": False},
+            },
+        )
+        record = await api.api_get_user_address(user_id)
+        address_settings = (record or {}).get("addressSettings") or {}
+        auto_accept = address_settings.get("autoAccept") or {}
+        if (
+            address_settings.get("businessAddress") is not False
+            or auto_accept.get("acceptIncognito") is not False
+        ):
+            raise RuntimeError("Native address settings were not confirmed")
+        conn = (record or {}).get("connLinkContact") or {}
+        address_link = conn.get("connFullLink")
+        if not isinstance(address_link, str) or not address_link:
+            raise RuntimeError("Native address link is unavailable")
+        return {"created": created, "link": address_link}
+    if operation == "create_group_link":
+        return await ensure_group_link(api, args["group_id"])
+    raise ValueError("Unsupported native operation")
+
+
 async def main() -> None:
     os.umask(0o077)
     settings = json.loads(await asyncio.to_thread(sys.stdin.readline))
@@ -470,9 +639,10 @@ async def main() -> None:
         SqliteDb(settings["database_prefix"], settings["database_key"]),
         confirm=MigrationConfirmation.YES_UP,
     )
-    queue = NativeEvents(settings["user_id"], settings["chats"])
-    connected = False
-    secondary = False
+    runtime = WorkerRuntime(
+        queue=NativeEvents(settings["user_id"], settings["chats"]),
+        settings=settings,
+    )
     try:
         user = await api.api_get_active_user()
         if user is None and settings.get("create_name"):
@@ -487,12 +657,10 @@ async def main() -> None:
             response = await api.send_chat_cmd("/_start main=off snd_files=off")
             if response.get("type") not in {"chatStarted", "chatRunning"}:
                 raise RuntimeError("Secondary controller rejected")
-            secondary = True
+            runtime.secondary = True
         emit(kind="ready", user_id=user["userId"] if user else None)
 
         async def drain() -> None:
-            nonlocal connected
-
             try:
                 while True:
                     event = await api.recv_chat_event(wait_us=100_000)
@@ -500,11 +668,11 @@ async def main() -> None:
                         continue
                     if (
                         event.get("type") in {"contactConnected", "userJoinedGroup"}
-                        and event["user"]["userId"] == settings["user_id"]
+                        and event["user"]["userId"] == runtime.settings["user_id"]
                     ):
-                        connected = True
+                        runtime.connected = True
                         emit(kind="wake")
-                    if queue.feed(event):
+                    if runtime.queue.feed(event):
                         emit(kind="wake")
             except Exception:
                 # A blocked stdin reader may outlive TaskGroup cancellation.
@@ -516,139 +684,11 @@ async def main() -> None:
             events = tasks.create_task(drain())
             while line := await asyncio.to_thread(sys.stdin.readline):
                 command = json.loads(line)
-                operation, args = command["op"], command.get("args", {})
+                if command["op"] == "close":
+                    events.cancel()
+                    break
                 try:
-                    if operation == "close":
-                        events.cancel()
-                        break
-                    if operation == "start":
-                        if secondary:
-                            await api.send_chat_cmd("/_stop")
-                            secondary = False
-                        await api.start_chat()
-                        result: object = True
-                    elif operation == "history":
-                        result = await chat_history_page(
-                            api,
-                            chat_type=args["chat_type"],
-                            chat_id=args["chat_id"],
-                            before=args.get("before"),
-                            count=args.get("count", 64),
-                        )
-
-                    elif operation == "events":
-                        result = queue.take()
-                        if queue.records:
-                            emit(kind="wake")
-                    elif operation == "connection_status":
-                        result = connected
-                    elif operation == "quote_target":
-                        result = await quote_target_available(
-                            api,
-                            user_id=settings["user_id"],
-                            chat_type=args["chat_type"],
-                            chat_id=args["chat_id"],
-                            item_id=args["item_id"],
-                        )
-                    elif operation == "item_versions":
-                        result = await chat_item_versions(
-                            api,
-                            user_id=settings["user_id"],
-                            chat_type=args["chat_type"],
-                            chat_id=args["chat_id"],
-                            item_id=args["item_id"],
-                        )
-                    elif operation == "receive_file":
-                        result = await receive_file(
-                            api,
-                            file_id=args["file_id"],
-                            destination=args["destination"],
-                        )
-                    elif operation == "read_file":
-                        result = await read_file(
-                            api,
-                            path=args["path"],
-                            spill=args["spill"],
-                            file_key=args.get("file_key"),
-                            file_nonce=args.get("file_nonce"),
-                        )
-                    elif operation == "send":
-                        quote = args.get("quoted_item_id")
-                        if quote is not None and (
-                            type(quote) is not int or not 1 <= quote <= 2**63 - 1
-                        ):
-                            raise ValueError("Invalid native quoted item identity")
-                        composed: dict[str, Any] = {
-                            "msgContent": {"type": "text", "text": args["text"]},
-                            "mentions": {},
-                        }
-                        if quote is not None:
-                            composed["quotedItemId"] = quote
-                        file_path = args.get("file_path")
-                        if file_path is not None:
-                            # Files are sent as part of the message: the
-                            # staged file rides ComposedMessage.fileSource
-                            # and the caption rides msgContent.
-                            if not isinstance(file_path, str) or not os.path.isabs(
-                                file_path
-                            ):
-                                raise ValueError("Invalid native file source")
-                            composed["msgContent"] = {
-                                "type": "file",
-                                "text": args["text"],
-                            }
-                            composed["fileSource"] = {"filePath": file_path}
-                        result = await api.api_send_messages(
-                            {"chatType": args["chat_type"], "chatId": args["chat_id"]},
-                            [cast("T.ComposedMessage", composed)],
-                        )
-                    elif operation == "groups":
-                        result = await api.api_list_groups(user["userId"])
-                    elif operation == "new_group":
-                        result = await api.api_new_group(
-                            user["userId"],
-                            {"displayName": args["name"], "fullName": ""},
-                        )
-                    elif operation == "accept_group":
-                        result = await api.api_join_group(args["group_id"])
-                    elif operation == "contacts":
-                        result = await api.api_list_contacts(user["userId"])
-                    elif operation == "join":
-                        connected = False
-                        result = await api.api_connect_active_user(args["link"])
-                    elif operation == "create_address":
-                        user_id = user["userId"]
-                        created = await api.api_get_user_address(user_id) is None
-                        if created:
-                            await api.api_create_user_address(user_id)
-                        # acceptIncognito controls the accepting bot's profile,
-                        # not admission of an incognito remote peer.
-                        await api.api_set_address_settings(
-                            user_id,
-                            {
-                                "businessAddress": False,
-                                "autoAccept": {"acceptIncognito": False},
-                            },
-                        )
-                        record = await api.api_get_user_address(user_id)
-                        address_settings = (record or {}).get("addressSettings") or {}
-                        auto_accept = address_settings.get("autoAccept") or {}
-                        if (
-                            address_settings.get("businessAddress") is not False
-                            or auto_accept.get("acceptIncognito") is not False
-                        ):
-                            raise RuntimeError(
-                                "Native address settings were not confirmed"
-                            )
-                        conn = (record or {}).get("connLinkContact") or {}
-                        address_link = conn.get("connFullLink")
-                        if not isinstance(address_link, str) or not address_link:
-                            raise RuntimeError("Native address link is unavailable")
-                        result = {"created": created, "link": address_link}
-                    elif operation == "create_group_link":
-                        result = await ensure_group_link(api, args["group_id"])
-                    else:
-                        raise ValueError("Unsupported native operation")
+                    result = await run_command(api, runtime, user, command)
                     emit(kind="result", id=command["id"], result=result)
                 except Exception:
                     # Native errors can contain connection links, keys, or content.
@@ -656,7 +696,7 @@ async def main() -> None:
             events.cancel()
     finally:
         try:
-            if api.started or secondary:
+            if api.started or runtime.secondary:
                 await api.send_chat_cmd("/_stop")
         finally:
             await api.close()

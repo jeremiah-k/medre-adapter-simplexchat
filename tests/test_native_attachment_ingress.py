@@ -87,6 +87,8 @@ async def test_completed_transfer_admits_verified_plaintext_bytes(tmp_path):
         descriptor = declared_descriptor_from_event_payload(event.payload)
         assert descriptor.filename == "report.pdf"
         assert descriptor.size_bytes == 64
+        # The worker read is bounded one byte past the policy cap.
+        assert session.read_calls[0]["cap"] == 1024
     finally:
         await stopped(adapter)
 
@@ -248,6 +250,23 @@ async def test_missing_at_rest_source_terminates_permanently(tmp_path):
         assert descriptor.unavailable_reason == "content_missing"
         # Gone at source is terminal: one admission, no retry churn.
         assert ctx.admit_inbound.await_count == 1
+    finally:
+        await stopped(adapter)
+
+
+async def test_lying_declared_size_admits_oversized_from_the_capped_read(tmp_path):
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    at_rest = str(tmp_path / "state" / "attachments" / "32-7")
+    session.files_by_path[at_rest] = b"z" * 2000
+    await started(adapter, ctx)
+    try:
+        session.incoming_event(file_complete_event(32, path=at_rest))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, _, attachment = admitted_event(ctx)
+        assert attachment is None
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+        assert descriptor.unavailable_reason == "oversized"
+        assert session.read_calls[0]["cap"] == 1024
     finally:
         await stopped(adapter)
 

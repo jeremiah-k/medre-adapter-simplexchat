@@ -65,10 +65,116 @@ async def test_read_file_reads_plain_files_to_the_spill_path(tmp_path: Path):
     source.write_bytes(b"plain-bytes")
     spill = tmp_path / "spill.bin"
     result = await read_file(
-        FakeApi(), path=str(source), spill=str(spill), file_key=None, file_nonce=None
+        FakeApi(),
+        path=str(source),
+        spill=str(spill),
+        file_key=None,
+        file_nonce=None,
+        cap=1024,
     )
     assert result == {"outcome": "verified", "size": 11}
     assert spill.read_bytes() == b"plain-bytes"
+
+
+async def test_read_file_caps_the_plain_read_one_byte_past_the_cap(tmp_path: Path):
+    from medre.adapters.simplexchat.worker import read_file
+
+    source = tmp_path / "native.bin"
+    source.write_bytes(b"x" * 40)
+    spill = tmp_path / "spill.bin"
+    result = await read_file(
+        FakeApi(),
+        path=str(source),
+        spill=str(spill),
+        file_key=None,
+        file_nonce=None,
+        cap=8,
+    )
+    assert result == {"outcome": "verified", "size": 9}
+    assert len(spill.read_bytes()) == 9
+
+
+async def test_read_file_caps_decrypted_sources_at_the_spill(
+    tmp_path: Path, monkeypatch
+):
+    import simplex_chat.core as sdk_core
+
+    from medre.adapters.simplexchat.worker import read_file
+
+    async def fake_read(path, args):
+        return b"y" * 40
+
+    monkeypatch.setattr(sdk_core, "chat_read_file", fake_read)
+    at_rest = tmp_path / "native.bin"
+    at_rest.write_bytes(b"encrypted-at-rest")
+    spill = tmp_path / "spill.bin"
+    result = await read_file(
+        FakeApi(),
+        path=str(at_rest),
+        spill=str(spill),
+        file_key="AQ==",
+        file_nonce="Bg==",
+        cap=8,
+    )
+    assert result == {"outcome": "verified", "size": 9}
+    assert len(spill.read_bytes()) == 9
+
+
+async def test_dispatch_forwards_the_cap_to_read_file(tmp_path: Path):
+    """The worker dispatch passes the policy cap through to ``read_file``.
+
+    ``read_file`` requires the keyword-only ``cap``; a dispatch that omits
+    it fails every attachment read with ``TypeError`` before the source is
+    ever touched, and ``NativeSession`` bypasses this call site.
+    """
+    from medre.adapters.simplexchat.worker import (
+        NativeEvents,
+        WorkerRuntime,
+        run_command,
+    )
+
+    class Api:
+        pass
+
+    runtime = WorkerRuntime(queue=NativeEvents(1, ["group:1"]), settings={"user_id": 1})
+    source = tmp_path / "src.bin"
+    source.write_bytes(b"0123456789")
+    spill = tmp_path / "spill.bin"
+    result = await run_command(
+        Api(),
+        runtime,
+        {"userId": 1},
+        {
+            "op": "read_file",
+            "id": "0" * 32,
+            "args": {"path": str(source), "spill": str(spill), "cap": 8},
+        },
+    )
+    assert result == {"outcome": "verified", "size": 9}
+    assert spill.read_bytes() == b"012345678"
+
+
+async def test_read_file_rejects_an_invalid_cap(tmp_path: Path):
+    from medre.adapters.simplexchat.worker import read_file
+
+    with pytest.raises(ValueError, match="native file read cap"):
+        await read_file(
+            FakeApi(),
+            path=str(tmp_path / "native.bin"),
+            spill=str(tmp_path / "spill.bin"),
+            file_key=None,
+            file_nonce=None,
+            cap=0,
+        )
+    with pytest.raises(ValueError, match="native file read cap"):
+        await read_file(
+            FakeApi(),
+            path=str(tmp_path / "native.bin"),
+            spill=str(tmp_path / "spill.bin"),
+            file_key=None,
+            file_nonce=None,
+            cap="8",
+        )
 
 
 async def test_read_file_reports_gone_sources_as_missing(tmp_path: Path, monkeypatch):
@@ -86,6 +192,7 @@ async def test_read_file_reports_gone_sources_as_missing(tmp_path: Path, monkeyp
         spill=str(tmp_path / "spill.bin"),
         file_key="AQ==",
         file_nonce="Bg==",
+        cap=1024,
     ) == {"outcome": "missing"}
     assert await read_file(
         FakeApi(),
@@ -93,6 +200,7 @@ async def test_read_file_reports_gone_sources_as_missing(tmp_path: Path, monkeyp
         spill=str(tmp_path / "spill.bin"),
         file_key=None,
         file_nonce=None,
+        cap=1024,
     ) == {"outcome": "missing"}
 
 
@@ -119,6 +227,7 @@ async def test_read_file_decrypts_at_rest_sources_through_the_sdk(
         spill=str(spill),
         file_key="AQ==",
         file_nonce="Bg==",
+        cap=1024,
     )
     assert result == {"outcome": "verified", "size": 15}
     assert calls["args"][1] == {"fileKey": "AQ==", "fileNonce": "Bg=="}
