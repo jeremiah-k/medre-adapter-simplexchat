@@ -24,10 +24,15 @@ int64 values. Active ordinary groups and active accepted contacts are eligible;
 private member-support conversations are excluded. Native references and sender
 identities MUST include the profile and user scope.
 
-Only complete unedited received text is canonical message history. Native sent
-items, files, controls, blocked or locally hidden group members, and partial live
-messages MUST NOT enter the canonical stream. Metadata exports only the versioned
-public projection described by the native namespace schema.
+Only complete unedited received text and eligible completed file transfers are
+canonical message history: a received carrier whose transfer completed decodes
+as a `message.file` event — the caption is the message text and the descriptor
+names the transfer, admitted with its retained bytes or as an explicit
+unavailable descriptor when policy refuses the fetch. Native sent items,
+unfinished file carriers (invitations and in-flight transfers), controls,
+blocked or locally hidden group members, and partial live messages MUST NOT
+enter the canonical stream. Metadata exports only the versioned public
+projection described by the native namespace schema.
 
 Remote chat-item mutations decode into canonical mutation events beside created
 history. A `chatItemUpdated` row whose `CIMeta.itemEdited` is set decodes as
