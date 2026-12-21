@@ -2021,12 +2021,16 @@ class SimplexChatAdapter(AdapterContract):
                     assert content_ref is not None and self.ctx is not None
                     seam = self.ctx.attachments
                     assert seam is not None
-                    # One permit covers loading the retained bytes and the
-                    # native send trigger; each stage carries the policy
-                    # deadline. Preparation failures release the unsent
-                    # reservation below: nothing reached the native queue,
-                    # so the attempt stays retryable and its reason stays
-                    # specific.
+                    # The permit bounds the retained-bytes load: the seam
+                    # contract scopes transfer permits to the binary
+                    # transfer itself — acquire before allocating or
+                    # reading a full blob — and core bounds concurrent
+                    # deliveries separately, so staging and the native
+                    # send trigger run outside it. Each stage carries the
+                    # policy deadline. Preparation failures release the
+                    # unsent reservation below: nothing reached the native
+                    # queue, so the attempt stays retryable and its reason
+                    # stays specific.
                     try:
                         stored = await self._load_attachment(
                             seam, result.event_id, content_ref
