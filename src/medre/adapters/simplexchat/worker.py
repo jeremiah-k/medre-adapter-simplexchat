@@ -99,7 +99,11 @@ async def chat_item_versions(
     so the full list never crosses the wire (the one response-size
     exception to the recorded containment decision that otherwise leaves
     the session reader's line limit as the boundary; owner ruling
-    2026-12-19). ``absent`` is terminal: the store reports the item missing
+    2026-12-19) — together with the verified item's ``CIFile``, so the
+    staged-send sweep reads the transfer status from the same verified
+    exact-item snapshot instead of a paginated history page that can
+    miss the item.
+    ``absent`` is terminal: the store reports the item missing
     (``ChatAPIError.store_error_type == "chatItemNotFound"``) or a verified
     exact item is now deleted or moderated with no version rows left.
     ``unverified`` covers a failed read, every identity or shape
@@ -183,7 +187,7 @@ async def chat_item_versions(
             return {"outcome": "unverified"}
         if newest is None or version_id > newest["chatItemVersionId"]:
             newest = row
-    return {"outcome": "verified", "version": newest}
+    return {"outcome": "verified", "version": newest, "file": item.get("file")}
 
 
 def _native_file_well_formed(file: Any) -> bool:
@@ -535,8 +539,10 @@ async def run_command(
         )
     if operation == "file_status":
         # One staged-source probe: the same bounded page read as history,
-        # but legitimate after reception started — the owner's sweep runs
-        # once per start to verify a sent item's transfer state.
+        # but legitimate after reception started — the owner's sweep
+        # consults it only for rows whose send never resolved to a native
+        # identity; identity-bearing rows verify through the exact
+        # item-versions lookup above.
         return await chat_history_page(
             api,
             chat_type=args["chat_type"],
