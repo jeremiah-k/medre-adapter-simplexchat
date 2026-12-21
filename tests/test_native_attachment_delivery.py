@@ -341,32 +341,74 @@ async def test_cancelled_queued_send_releases_the_reservation(tmp_path):
         adapter.ledger.close()
 
 
-async def test_cancelled_staging_leaves_no_orphan_directory(tmp_path, monkeypatch):
-    """Cancellation cannot strand an untracked staging directory.
+@pytest.mark.parametrize("blocked", ["mkdir", "write"])
+async def test_cancelled_staging_waits_for_in_flight_file_operation(
+    tmp_path, monkeypatch, blocked
+):
+    """Cancellation drains the started filesystem operation before cleanup.
 
-    Cancelling a ``to_thread`` operation does not stop its thread: the
-    cleanup must wait for every started filesystem operation, or the
-    ``mkdir`` landing behind the removal leaves a directory no ledger
-    entry names and no staged-send sweep would ever reclaim.
+    Cancelling a ``to_thread`` operation does not stop its thread: cleanup
+    must wait for the worker to finish before removing the directory, so
+    neither a late ``mkdir`` nor a partial write can land after removal.
     """
+    import shutil
+    import threading
+
     adapter, session, ctx = live_adapter(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    real_mkdir = Path.mkdir
+    real_write = Path.write_bytes
     real_to_thread = asyncio.to_thread
 
-    async def slow_mkdir(func, *args):
-        if getattr(func, "__name__", "") == "mkdir":
-            await asyncio.sleep(0.05)
+    async def immediate_cleanup(func, *args):
+        if func is shutil.rmtree:
+            func(*args)
+            return None
         return await real_to_thread(func, *args)
 
-    monkeypatch.setattr(asyncio, "to_thread", slow_mkdir)
+    def gated_mkdir(self, *args, **kwargs):
+        if blocked == "mkdir":
+            started.set()
+            assert release.wait(5)
+            try:
+                return real_mkdir(self, *args, **kwargs)
+            finally:
+                finished.set()
+        return real_mkdir(self, *args, **kwargs)
+
+    def gated_write(self, data):
+        started.set()
+        assert release.wait(5)
+        try:
+            return real_write(self, data)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(Path, "mkdir", gated_mkdir)
+    monkeypatch.setattr(Path, "write_bytes", gated_write)
+    # Run the cleanup removal inline so the old ordering (removal before the
+    # blocked worker lands) deterministically completes while the barrier is
+    # held; the fixed ordering still cannot reach it until the worker drains.
+    monkeypatch.setattr(asyncio, "to_thread", immediate_cleanup)
     try:
         task = asyncio.create_task(adapter._stage_attachment(b"ABCD", "report.pdf"))
-        await asyncio.sleep(0.01)
+        assert await asyncio.wait_for(asyncio.to_thread(started.wait, 1), 2)
         task.cancel()
+        # Let the cancellation reach the cleanup arm while the worker
+        # operation is still held behind the release barrier.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
+        assert await asyncio.to_thread(finished.wait, 1)
         snd = tmp_path / "state" / "attachments" / "snd"
         assert not snd.exists() or not any(snd.iterdir())
     finally:
+        release.set()
         adapter.ledger.close()
 
 

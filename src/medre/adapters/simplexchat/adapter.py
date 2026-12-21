@@ -2209,24 +2209,30 @@ class SimplexChatAdapter(AdapterContract):
         """
         root = Path(self.config.state_dir) / "attachments" / "snd" / uuid4().hex
         staging = root / _staged_filename(filename)
-        inflight: list[asyncio.Future[Any]] = []
+        inflight: list[asyncio.Task[Any]] = []
         try:
-            mkdir = asyncio.ensure_future(
+            mkdir = asyncio.create_task(
                 asyncio.to_thread(root.mkdir, 0o700, True, True)
             )
             inflight.append(mkdir)
-            await mkdir
-            write = asyncio.ensure_future(asyncio.to_thread(staging.write_bytes, data))
+            await asyncio.shield(mkdir)
+            write = asyncio.create_task(asyncio.to_thread(staging.write_bytes, data))
             inflight.append(write)
-            await write
+            await asyncio.shield(write)
         except BaseException:
             # Cancellation does not stop a running ``to_thread`` operation:
             # a removed root can still be recreated by the thread behind
-            # it. Every started filesystem operation must land before the
-            # cleanup, so a cancelled setup cannot strand an untracked
-            # directory no staged-send sweep would ever see.
+            # it. Shield each started filesystem operation from cancellation
+            # and drain it before cleanup, so no directory or partial file
+            # can land after the removal.
             if inflight:
-                await asyncio.gather(*inflight, return_exceptions=True)
+                drain = asyncio.gather(*inflight, return_exceptions=True)
+                while not drain.done():
+                    try:
+                        await asyncio.shield(drain)
+                    except asyncio.CancelledError:
+                        continue
+                drain.result()
             await asyncio.to_thread(shutil.rmtree, root, True)
             raise
         return staging
