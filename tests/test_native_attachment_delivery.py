@@ -296,6 +296,49 @@ async def test_cancelled_before_the_send_trigger_releases_the_reservation(tmp_pa
         adapter.ledger.close()
 
 
+async def test_cancelled_queued_send_releases_the_reservation(tmp_path):
+    """A send cancelled before its request was written stays replayable.
+
+    The session marks a cancellation that unwound before the write — the
+    lock queue — so a queued send cannot strand an uncertain reservation
+    for command bytes that never existed: the unsent reservation releases
+    and the staged source is reclaimed, exactly like the pre-wire
+    refusals.
+    """
+    from medre.adapters.simplexchat.session import PreWriteCancellation
+
+    content = StoredContent()
+    content.retain("evt-file", CONTENT_REF, b"ABCD")
+    adapter, session, ctx = live_adapter(tmp_path, attachment_seam(content=content))
+    original_call = session.call
+    queued = asyncio.Event()
+
+    async def gated_call(op, **args):
+        if op == "send":
+            queued.set()
+            try:
+                await asyncio.Event().wait()  # cancelled while queued
+            except asyncio.CancelledError:
+                # The real session raises this for a cancellation that
+                # unwound before the request was written.
+                raise PreWriteCancellation from None
+        return await original_call(op, **args)
+
+    session.call = gated_call
+    try:
+        task = asyncio.create_task(adapter.deliver(media_result()))
+        await asyncio.wait_for(queued.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert session.sent == []
+        # Nothing was written, so the reservation releases for the retry.
+        reserved, _ = adapter.ledger.reserve(media_provenance(), "group:1", "x")
+        assert reserved
+        snd = tmp_path / "state" / "attachments" / "snd"
+        assert not snd.exists() or not any(snd.iterdir())
+    finally:
+        adapter.ledger.close()
 async def test_cancelled_after_the_send_trigger_keeps_the_reservation(tmp_path):
     """Cancellation after the send trigger stays uncertain."""
     content = StoredContent()

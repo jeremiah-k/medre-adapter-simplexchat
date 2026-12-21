@@ -441,6 +441,41 @@ async def test_cancelled_call_terminates_native_owner(config, stub_sdk):
     await session.stop()
 
 
+async def test_cancelled_while_queued_on_the_lock_is_pre_write(config, stub_sdk):
+    """A call cancelled before its request was written keeps the owner.
+
+    The session lock queue is the only suspension point before the write,
+    so a caller cancelled there receives the pre-write marker — still a
+    cancellation for every handler — instead of the bare exception the
+    post-write arm raises. The abort-on-uncertain stop must not run for
+    command bytes that never existed.
+    """
+    from medre.adapters.simplexchat.session import PreWriteCancellation
+
+    session = SimplexChatSession(config)
+    await session.start()
+    process = session.process
+    try:
+        async with session.lock:
+            queued = asyncio.create_task(session.call("groups"))
+            for _ in range(4):
+                await asyncio.sleep(0)
+            assert not queued.done()
+            assert not session.failed
+            queued.cancel()
+            with pytest.raises(asyncio.CancelledError) as excinfo:
+                await queued
+            assert isinstance(excinfo.value, PreWriteCancellation)
+        assert process.returncode is None
+        assert not session.failed
+        # The session stays usable: no abort ran, so the next call writes
+        # and the worker answers it.
+        reply = await asyncio.wait_for(session.call("start"), 1)
+        assert reply is True
+    finally:
+        await session.stop()
+
+
 async def test_outer_deadline_on_contained_call_keeps_the_owner(
     config, stub_sdk, monkeypatch
 ):

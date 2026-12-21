@@ -30,6 +30,17 @@ class SessionUnavailable(SessionError):
     """A call refused before any command bytes reached the worker."""
 
 
+class PreWriteCancellation(asyncio.CancelledError):
+    """A cancelled call whose request bytes were never written.
+
+    The worker never received the command, so a caller that had already
+    reserved native state may release that reservation for a clean retry
+    instead of the uncertain handoff path. The marker subclasses
+    ``CancelledError``: every cancellation handler keeps catching it and
+    task cancellation semantics are unchanged.
+    """
+
+
 class SimplexChatSession:
     def __init__(self, config: SimplexChatConfig) -> None:
         self.config = config
@@ -271,93 +282,110 @@ class SimplexChatSession:
     async def call(
         self, operation: str, *, contained_deadline: bool = False, **args: Any
     ) -> Any:
-        async with self.lock:
-            if (
-                self.failed
-                or self.process is None
-                or self.process.returncode is not None
-            ):
-                raise SessionUnavailable("SimpleX session is unavailable")
-            if self.late_awaits and not contained_deadline:
-                # A contained lookup retired its id and released this lock
-                # while the worker's serial command loop may still be
-                # blocked inside its native read. Non-contained work must
-                # not queue behind that read: a send that times out there
-                # would stop the owner and strand an uncertain handoff
-                # reservation a pre-write refusal releases cleanly
-                # instead.
-                raise SessionUnavailable(
-                    "SimpleX session awaits a contained command's late reply"
-                )
-            command = uuid4().hex
-            future = asyncio.get_running_loop().create_future()
-            self.pending[command] = future
-            try:
-                async with asyncio.timeout(self.config.command_timeout_seconds):
-                    stdin = self.process.stdin
-                    if stdin is None:
-                        raise SessionUnavailable("SimpleX session is unavailable")
-                    stdin.write(
-                        (
-                            json.dumps({"op": operation, "id": command, "args": args})
-                            + "\n"
-                        ).encode()
-                    )
-                    await stdin.drain()
-                    return await future
-            except (
-                TimeoutError,
-                asyncio.CancelledError,
-                BrokenPipeError,
-                ConnectionResetError,
-            ) as exc:
-                if contained_deadline and isinstance(
-                    exc, (TimeoutError, asyncio.CancelledError)
+        written = False
+        try:
+            async with self.lock:
+                if (
+                    self.failed
+                    or self.process is None
+                    or self.process.returncode is not None
                 ):
-                    # A contained deadline serves only read-only, idempotent
-                    # lookups: a late answer cannot corrupt state, so the
-                    # pending id retires and the owned worker keeps running
-                    # for the retry. This covers both this call's own
-                    # deadline and an outer ``wait_for`` cancelling the
-                    # call — stopping the worker there would leave one
-                    # attachment timeout stalling every later event poll
-                    # until restart. The retired id joins ``late_awaits``
-                    # through ``_retire_contained`` — unless its reply was
-                    # already consumed (``answered``) — and stays there
-                    # until the reply is observed or lost: the worker's
-                    # serial command loop may still be blocked inside the
-                    # native read, so new non-contained calls refuse before
-                    # writing instead of queueing behind it. Every other
-                    # operation and every transport failure keeps the
-                    # abort-on-uncertain policy.
-                    self._retire_contained(command, future)
-                    if isinstance(exc, TimeoutError):
+                    raise SessionUnavailable("SimpleX session is unavailable")
+                if self.late_awaits and not contained_deadline:
+                    # A contained lookup retired its id and released this lock
+                    # while the worker's serial command loop may still be
+                    # blocked inside its native read. Non-contained work must
+                    # not queue behind that read: a send that times out there
+                    # would stop the owner and strand an uncertain handoff
+                    # reservation a pre-write refusal releases cleanly
+                    # instead.
+                    raise SessionUnavailable(
+                        "SimpleX session awaits a contained command's late reply"
+                    )
+                command = uuid4().hex
+                future = asyncio.get_running_loop().create_future()
+                self.pending[command] = future
+                try:
+                    async with asyncio.timeout(self.config.command_timeout_seconds):
+                        stdin = self.process.stdin
+                        if stdin is None:
+                            raise SessionUnavailable("SimpleX session is unavailable")
+                        stdin.write(
+                            (
+                                json.dumps(
+                                    {"op": operation, "id": command, "args": args}
+                                )
+                                + "\n"
+                            ).encode()
+                        )
+                        written = True
+                        await stdin.drain()
+                        return await future
+                except (
+                    TimeoutError,
+                    asyncio.CancelledError,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                ) as exc:
+                    if contained_deadline and isinstance(
+                        exc, (TimeoutError, asyncio.CancelledError)
+                    ):
+                        # A contained deadline serves only read-only, idempotent
+                        # lookups: a late answer cannot corrupt state, so the
+                        # pending id retires and the owned worker keeps running
+                        # for the retry. This covers both this call's own
+                        # deadline and an outer ``wait_for`` cancelling the
+                        # call — stopping the worker there would leave one
+                        # attachment timeout stalling every later event poll
+                        # until restart. The retired id joins ``late_awaits``
+                        # through ``_retire_contained`` — unless its reply was
+                        # already consumed (``answered``) — and stays there
+                        # until the reply is observed or lost: the worker's
+                        # serial command loop may still be blocked inside the
+                        # native read, so new non-contained calls refuse before
+                        # writing instead of queueing behind it. Every other
+                        # operation and every transport failure keeps the
+                        # abort-on-uncertain policy.
+                        self._retire_contained(command, future)
+                        if isinstance(exc, TimeoutError):
+                            raise SessionError(
+                                "SimpleX native command outcome is uncertain"
+                            ) from None
+                        task = asyncio.current_task()
+                        if task is not None and task.cancelling():
+                            # The caller cancelled this call: containment must
+                            # not swallow the cancellation. The worker keeps
+                            # running and the late reply retires the id.
+                            raise
                         raise SessionError(
                             "SimpleX native command outcome is uncertain"
                         ) from None
+                    await self.stop()
                     task = asyncio.current_task()
-                    if task is not None and task.cancelling():
-                        # The caller cancelled this call: containment must
-                        # not swallow the cancellation. The worker keeps
-                        # running and the late reply retires the id.
+                    if task is None or task.cancelling():
                         raise
                     raise SessionError(
                         "SimpleX native command outcome is uncertain"
                     ) from None
-                await self.stop()
-                task = asyncio.current_task()
-                if task is None or task.cancelling():
-                    raise
-                raise SessionError(
-                    "SimpleX native command outcome is uncertain"
-                ) from None
-            finally:
-                self.pending.pop(command, None)
-                self.answered.discard(command)
-                if not future.done():
-                    future.cancel()
-                elif not future.cancelled():
-                    future.exception()
+                finally:
+                    self.pending.pop(command, None)
+                    self.answered.discard(command)
+                    if not future.done():
+                        future.cancel()
+                    elif not future.cancelled():
+                        future.exception()
+        except asyncio.CancelledError:
+            if written:
+                raise
+            # The lock queue is the only suspension point before the write,
+            # so this arm is exactly a caller cancelled while its request
+            # waited to be written: no command bytes reached the worker, the
+            # abort-on-uncertain stop must not run, and the cancellation is
+            # marked so a caller that already reserved native state can
+            # release that reservation for a clean retry instead of the
+            # uncertain handoff path. A post-write cancellation re-raises
+            # untouched and keeps its uncertain outcome.
+            raise PreWriteCancellation from None
 
     def _kill_owned(self) -> None:
         # Once the leader has been reaped its PID may be reused by an unrelated

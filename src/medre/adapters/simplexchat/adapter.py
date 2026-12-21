@@ -39,7 +39,12 @@ from medre.core.supervision.diagnostic_contract import COMMON_DIAGNOSTIC_KEYS
 
 from .codec import SimplexChatCodec, _event_timestamp, chat_channel
 from .config import SimplexChatConfig, plain_text
-from .session import SessionError, SessionUnavailable, SimplexChatSession
+from .session import (
+    PreWriteCancellation,
+    SessionError,
+    SessionUnavailable,
+    SimplexChatSession,
+)
 from .startup_info import build_startup_info
 from .state import HandoffLedger, InboxLedger
 
@@ -2109,18 +2114,19 @@ class SimplexChatAdapter(AdapterContract):
                 if media:
                     self.outbound_attachment_transfers += 1
                 self.ledger.accepted(provenance, native_id)
-        except asyncio.CancelledError:
-            if submitted:
+        except asyncio.CancelledError as exc:
+            if submitted and not isinstance(exc, PreWriteCancellation):
                 # Cancellation after the trigger may have reached the native
                 # queue: keep the reservation so the retry resolves through
                 # the ledger's uncertain path.
                 raise
-            # Cancellation before the trigger issued no native command bytes
-            # — the quote lookup, the seam load, or the staging write was
-            # still in flight. Release the unsent reservation and reclaim
-            # the staged file exactly as the pre-wire SessionUnavailable arm
-            # does, so the retry replays instead of resolving permanently
-            # uncertain.
+            # Cancellation before any native command bytes were written —
+            # the quote lookup, the seam load, the staging write, or a send
+            # still queued on the session lock, which the session marks as
+            # a pre-write cancellation. Release the unsent reservation and
+            # reclaim the staged file exactly as the pre-wire
+            # SessionUnavailable arm does, so the retry replays instead of
+            # resolving permanently uncertain.
             await self._discard_staged_source(self.ledger.release(provenance))
             raise
         except SessionUnavailable:
