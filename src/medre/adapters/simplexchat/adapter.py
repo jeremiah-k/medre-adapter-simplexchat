@@ -2074,11 +2074,17 @@ class SimplexChatAdapter(AdapterContract):
         ownership boundary: the sent item's file status moving past
         ``sndStored`` — encryption finished, upload running from the
         encrypted copy — or the item disappearing, which cancels its
-        transfer. Inconclusive reads keep the file for the next start.
-        Rows whose send never resolved natively match their source path
-        against the channel's newest page instead, and unmatched files
-        stay durable because the uncertain handoff may still have reached
-        the native queue. Best-effort per row: one failure keeps its file.
+        transfer. Rows with a native identity verify that exact item
+        through the typed item-versions lookup: absence from a paginated
+        page is not proof a still-stored item is gone — pagination can
+        miss it (a backdated neighbor reorders the page below the anchor)
+        — while the exact lookup's ``absent`` outcome is the store's
+        authoritative verdict and its ``unverified`` outcome keeps the
+        file. Rows whose send never resolved natively match their source
+        path against the channel's newest page instead, and unmatched
+        files stay durable because the uncertain handoff may still have
+        reached the native queue. Best-effort per row: one failure keeps
+        its file for the next sweep.
         """
         assert self.ledger is not None
         for (
@@ -2094,14 +2100,25 @@ class SimplexChatAdapter(AdapterContract):
                 item_id = (
                     None if native_id is None else int(native_id.rsplit(":", 1)[1])
                 )
-                page = await session.call(
-                    "file_status",
-                    chat_type=kind,
-                    chat_id=number,
-                    before=None if item_id is None else item_id + 1,
-                    contained_deadline=True,
-                )
-                if self._staged_ownership_passed(page, item_id, staged):
+                if item_id is not None:
+                    reply = await session.call(
+                        "item_versions",
+                        chat_type=kind,
+                        chat_id=number,
+                        item_id=item_id,
+                        contained_deadline=True,
+                    )
+                    released = self._staged_item_released(reply)
+                else:
+                    page = await session.call(
+                        "file_status",
+                        chat_type=kind,
+                        chat_id=number,
+                        before=None,
+                        contained_deadline=True,
+                    )
+                    released = self._staged_path_released(page, staged)
+                if released:
                     await asyncio.to_thread(shutil.rmtree, Path(staged).parent, True)
                     self.ledger.clear_stage(outbox, attempt)
                     self.outbound_staged_swept += 1
@@ -2117,30 +2134,42 @@ class SimplexChatAdapter(AdapterContract):
                     )
 
     @staticmethod
-    def _staged_ownership_passed(page: Any, item_id: int | None, staged: str) -> bool:
-        """Whether one staged source's native dependency provably ended.
+    def _staged_item_released(reply: Any) -> bool:
+        """Whether one exact-item read proves the staged source released.
 
-        A page read anchored just past the handoff's item names that item
-        when it still exists; its file status decides the boundary. A clean
-        read that cannot name the item proves it gone. The typed missing
-        anchor carries the newest page instead, so absence there is
-        inconclusive and keeps the file — a hard-deleted neighbor row must
-        not reclaim a source the worker may still be reading.
+        ``absent`` is the store's authoritative verdict that the item is
+        gone: its transfer was cancelled, so nothing reads the source.
+        ``verified`` names the item itself, and its CIFile status decides
+        — ``sndStored`` keeps the source (the sender may still be reading
+        it), any later status or a file-less row releases it.
+        ``unverified`` — a failed read, an identity mismatch, a malformed
+        reply — is inconclusive and keeps the source for the next sweep.
+        """
+        if not isinstance(reply, Mapping):
+            return False
+        outcome = reply.get("outcome")
+        if outcome == "absent":
+            return True
+        if outcome != "verified":
+            return False
+        status = _file_status(reply.get("file"))
+        return status is None or status != "sndStored"
+
+    @staticmethod
+    def _staged_path_released(page: Any, staged: str) -> bool:
+        """Whether one newest-page read releases an uncertain row's source.
+
+        Only a row that names the staged path decides: a status past
+        ``sndStored`` proves the sender moved to the encrypted copy, and a
+        file-less match carries no transfer at all. An unmatched page is
+        inconclusive — the uncertain handoff may still be queued
+        natively — so the file stays durable for the next sweep.
         """
         rows = page.get("chatItems") if isinstance(page, Mapping) else None
         if not isinstance(rows, list):
             return False
         for row in rows:
             if not isinstance(row, Mapping):
-                continue
-            meta = row.get("meta")
-            if item_id is not None:
-                if isinstance(meta, Mapping) and meta.get("itemId") == item_id:
-                    status = _file_status(row.get("file"))
-                    # sndStored keeps the source: the sender may still be
-                    # reading it. Any later status — or a file-less row,
-                    # which carries no transfer — releases it.
-                    return status is None or status != "sndStored"
                 continue
             native_file = row.get("file")
             source = (
@@ -2151,9 +2180,7 @@ class SimplexChatAdapter(AdapterContract):
             if isinstance(source, Mapping) and source.get("filePath") == staged:
                 status = _file_status(native_file)
                 return status is None or status != "sndStored"
-        if item_id is None or page.get("anchor") == "missing":
-            return False
-        return True
+        return False
 
     async def stop(self, timeout: float = 5.0) -> None:
         self._health_active = False

@@ -425,6 +425,109 @@ async def test_start_sweep_keeps_a_source_still_at_snd_stored(tmp_path):
         await resumed.stop()
 
 
+async def test_start_sweep_keeps_a_source_when_the_exact_read_is_unverified(
+    tmp_path,
+):
+    """An inconclusive exact-item read keeps the staged source durable.
+
+    The typed ``unverified`` outcome covers failed reads and malformed
+    replies; unlike a page read's silence it never hints at absence, so
+    the source stays until a sweep can verify the item's transfer state.
+    """
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    session = NativeSession(
+        SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    )
+    adapter, ctx = resumable(tmp_path, seam, session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(media_result())
+        (call,) = session.sent_files
+        staging = Path(call["file_path"])
+    finally:
+        await adapter.stop()
+    session.rows = [sent_item(100, status="sndComplete")]
+    session.versions[100] = {"outcome": "unverified"}
+    session.started = False  # a fresh native process
+    resumed, resumed_ctx = resumable(tmp_path, seam, session)
+    await resumed.start(resumed_ctx)
+    try:
+        assert await asyncio.to_thread(os.path.exists, staging)
+        assert resumed.outbound_staged_swept == 0
+    finally:
+        await resumed.stop()
+
+
+async def test_start_sweep_releases_a_source_whose_item_vanished(tmp_path):
+    """The store's authoritative absence verdict releases the source.
+
+    A cancelled transfer leaves no item behind; the exact lookup's typed
+    ``absent`` outcome is the store's own verdict that nothing reads the
+    staged source anymore, so the sweep reclaims it without waiting for
+    a status row that will never come.
+    """
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    session = NativeSession(
+        SimplexChatConfig("sx", chats=("group:1",), relay_prefix="")
+    )
+    adapter, ctx = resumable(tmp_path, seam, session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(media_result())
+        (call,) = session.sent_files
+        staging = Path(call["file_path"])
+        assert await asyncio.to_thread(os.path.exists, staging)
+    finally:
+        await adapter.stop()
+    session.versions[100] = {"outcome": "absent"}
+    session.started = False  # a fresh native process
+    resumed, resumed_ctx = resumable(tmp_path, seam, session)
+    await resumed.start(resumed_ctx)
+    try:
+        assert not await asyncio.to_thread(os.path.exists, staging)
+        assert resumed.ledger.staged_handoffs() == []
+        assert resumed.outbound_staged_swept == 1
+    finally:
+        await resumed.stop()
+
+
+async def test_idle_cycle_sweep_releases_a_completed_source_without_restart(
+    tmp_path, monkeypatch
+):
+    """Completed staged sends reclaim during operation, not only at restart.
+
+    A persistent bridge otherwise retains every outgoing attachment's
+    bytes until the next restart. The run loop's bounded idle cadence
+    walks the same verified boundary as the start sweep, so a source
+    whose item moved past ``sndStored`` is reclaimed while the adapter
+    keeps serving.
+    """
+    monkeypatch.setattr(
+        "medre.adapters.simplexchat.adapter._STAGED_SWEEP_SECONDS", 0.05
+    )
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    session = NativeSession(
+        SimplexChatConfig(
+            "sx", chats=("group:1",), relay_prefix="", poll_interval_seconds=0.01
+        )
+    )
+    adapter, ctx = resumable(tmp_path, seam, session)
+    await adapter.start(ctx)
+    try:
+        await adapter.deliver(media_result())
+        (call,) = session.sent_files
+        staging = Path(call["file_path"])
+        assert await asyncio.to_thread(os.path.exists, staging)
+        # The pinned sender finished with the source mid-session: the
+        # next idle sweep reclaims it without a restart.
+        session.rows = [sent_item(100, status="sndComplete")]
+        await wait_until(lambda: not os.path.exists(staging))
+        assert adapter.ledger.staged_handoffs() == []
+        assert adapter.outbound_staged_swept == 1
+    finally:
+        await adapter.stop()
+
+
 async def test_start_sweep_matches_an_uncertain_rows_staged_source(tmp_path):
     seam = attachment_seam(content=stored_content_stub(b"ABCD"))
     session = NativeSession(

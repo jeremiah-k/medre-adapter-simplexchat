@@ -392,7 +392,30 @@ class NativeSession:
         if op == "quote_target":
             return True
         if op == "item_versions":
+            # Explicitly seeded entries keep their precedence (edit tests
+            # pin them, including forced-unverified ``None`` entries).
+            # Only an item the stub carries no version entry for resolves
+            # from the live row, so rows seeded after construction — the
+            # staged-send sweep's rows — verify exactly like rows the
+            # stub was built with, CIFile included.
             stored = self.versions.get(args["item_id"])
+            live = next(
+                (row for row in self.rows if row["meta"]["itemId"] == args["item_id"]),
+                None,
+            )
+            if (
+                stored is None
+                and args["item_id"] not in self.versions
+                and live is not None
+            ):
+                version_row = baseline_version(live)
+                if type(version_row.get("chatItemVersionId")) is not int:
+                    return {"outcome": "unverified"}
+                return {
+                    "outcome": "verified",
+                    "version": deepcopy(version_row),
+                    "file": deepcopy(live.get("file")),
+                }
             if stored is None:
                 return {"outcome": "unverified"}
             if isinstance(stored, dict):
@@ -409,7 +432,11 @@ class NativeSession:
                     newest = row
             if newest is None:
                 return {"outcome": "unverified"}
-            return {"outcome": "verified", "version": deepcopy(newest)}
+            return {
+                "outcome": "verified",
+                "version": deepcopy(newest),
+                "file": None,
+            }
         if op == "send":
             self.sent.append(args)
             if self.fail_send:
