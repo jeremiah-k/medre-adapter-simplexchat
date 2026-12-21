@@ -173,6 +173,11 @@ _UNVERIFIED_EDIT_DEFERRAL_LIMIT = 16
 # start sweep reclaims after restart discovery, and this cadence reclaims
 # completed sends without waiting for the next restart.
 _STAGED_SWEEP_SECONDS = 60.0
+# One sweep pass visits at most this many rows within this many seconds:
+# a backlog larger than the pass bound waits for later cycles instead of
+# pinning the drain's event polling behind a long stretch of lookups.
+_STAGED_SWEEP_MAX_ROWS = 32
+_STAGED_SWEEP_MAX_SECONDS = 10.0
 # The combined live-admission buffer's record bound. The native queue
 # bounds its own memory at the same record count; the adapter's drain can
 # outrun that guard, so the combined pending buffer carries the bound
@@ -264,6 +269,7 @@ class SimplexChatAdapter(AdapterContract):
         self.outbound_attachment_transfers = 0
         self.outbound_staged_swept = 0
         self._next_staged_sweep = 0.0
+        self._sweep_cursor = 0
         # Spill paths whose contained read abandoned them while the worker
         # may still have been executing: re-unlinked every cycle until the
         # session's late awaits retire, since the worker writes the spill
@@ -2306,17 +2312,26 @@ class SimplexChatAdapter(AdapterContract):
         file. Rows whose send never resolved natively match their source
         path against the channel's newest page instead, and unmatched
         files stay durable because the uncertain handoff may still have
-        reached the native queue. Best-effort per row: one failure keeps
-        its file for the next sweep.
+        reached the native queue. Each pass walks at most
+        ``_STAGED_SWEEP_MAX_ROWS`` rows within ``_STAGED_SWEEP_MAX_SECONDS``
+        from a rotating cursor, so a backlog beyond one pass's bound waits
+        for later cycles instead of starving the drain's event poll.
+        Best-effort per row: one failure keeps its file for the next sweep.
         """
         assert self.ledger is not None
-        for (
-            outbox,
-            attempt,
-            request,
-            native_id,
-            staged,
-        ) in self.ledger.staged_handoffs():
+        rows = self.ledger.staged_handoffs()
+        if not rows:
+            return
+        deadline = time.monotonic() + _STAGED_SWEEP_MAX_SECONDS
+        start = self._sweep_cursor % len(rows)
+        visited = 0
+        for offset in range(min(len(rows), _STAGED_SWEEP_MAX_ROWS)):
+            if visited and time.monotonic() >= deadline:
+                break
+            outbox, attempt, request, native_id, staged = rows[
+                (start + offset) % len(rows)
+            ]
+            visited += 1
             try:
                 channel = json.loads(request)[1]
                 kind, number = self.config.destination(channel)
@@ -2355,6 +2370,7 @@ class SimplexChatAdapter(AdapterContract):
                         attempt,
                         exc,
                     )
+        self._sweep_cursor = (start + visited) % len(rows)
 
     @staticmethod
     def _staged_item_released(reply: Any) -> bool:

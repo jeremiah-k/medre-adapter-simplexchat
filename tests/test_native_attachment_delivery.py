@@ -771,6 +771,65 @@ async def test_start_sweep_matches_an_uncertain_rows_staged_source(tmp_path):
         await resumed.stop()
 
 
+async def test_staged_sweep_pass_visits_its_bound_and_resumes_the_rest(
+    tmp_path, monkeypatch
+):
+    """One sweep pass visits at most its row bound, then resumes the rest.
+
+    A sweep whose loop walked every staged row would pin the drain's event
+    polling behind a large backlog: the worker's buffer holds a fixed
+    record count and overflow stops the owner. Each pass walks the row
+    bound from a rotating cursor, and rows it does not reach sweep on the
+    next idle cycle.
+    """
+    monkeypatch.setattr(
+        "medre.adapters.simplexchat.adapter._STAGED_SWEEP_SECONDS", 0.05
+    )
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    session = NativeSession(
+        SimplexChatConfig(
+            "sx", chats=("group:1",), relay_prefix="", poll_interval_seconds=0.01
+        )
+    )
+    # Forty staged sends with native identities, every item's store
+    # verdict authoritative absence: each probed row releases its source.
+    ledger = HandoffLedger(tmp_path / "state" / "handoffs.sqlite")
+    for i in range(40):
+        provenance = DeliveryAttemptProvenance(
+            "evt-file", "plan-media", "sx", "group:1", f"outbox-{i}", 1, "live"
+        )
+        reserved, _ = ledger.reserve(provenance, "group:1", "see attached")
+        assert reserved
+        staged = tmp_path / "state" / "attachments" / "snd" / f"{i:02d}" / "report.pdf"
+        await asyncio.to_thread(staged.parent.mkdir, 0o700, True, True)
+        await asyncio.to_thread(staged.write_bytes, b"ABCD")
+        ledger.stage(provenance, str(staged))
+        ledger.accepted(provenance, f"p1:user:1:group:1:item:{100 + i}")
+    ledger.close()
+    session.versions.update({100 + i: {"outcome": "absent"} for i in range(40)})
+    adapter, ctx = resumable(tmp_path, seam, session)
+    await adapter.start(ctx)
+    try:
+        # The start sweep is one bounded pass: 32 exact lookups, not 40.
+        probed = [
+            args["item_id"] for op, args in session.calls if op == "item_versions"
+        ]
+        assert len(probed) == 32
+        assert len(set(probed)) == 32
+        assert len(adapter.ledger.staged_handoffs()) == 8
+        assert adapter.outbound_staged_swept == 32
+        # The next idle cycle resumes the cursor at the unvisited rows
+        # instead of re-probing the ones this pass already swept.
+        await wait_until(lambda: not adapter.ledger.staged_handoffs())
+        resumed = [
+            args["item_id"] for op, args in session.calls if op == "item_versions"
+        ][len(probed) :]
+        assert set(resumed) == {100 + i for i in range(40)} - set(probed)
+        assert adapter.outbound_staged_swept == 40
+    finally:
+        await adapter.stop()
+
+
 async def test_deliver_policy_disabled_fails_permanent(tmp_path):
     adapter, session, ctx = live_adapter(tmp_path, seam=None)
     try:
