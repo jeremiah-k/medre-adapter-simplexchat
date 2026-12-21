@@ -209,9 +209,9 @@ checks int64 conversation IDs and finite timeout values. CLI environment overrid
 select the same profile as the bridge. Discovery output escapes terminal controls
 and keeps unknown native exception text private.
 
-Text, direct/group conversations, native store-and-forward, native replies and
-fallback threads are advertised. Attachments, edits, reactions, deletions, typing,
-read receipts, presence and puppeting are not advertised. Source-side mutation
+Text, direct/group conversations, native store-and-forward, native replies,
+fallback threads and file transfers are advertised. Edits, reactions, deletions,
+typing, read receipts, presence and puppeting are not advertised. Source-side mutation
 decode changes no advertised destination capability: as a destination SimpleX
 keeps edits and deletions `unsupported`, and core's relation-target binding gate
 still suppresses unbound mutation deliveries. The bridge does not extend a

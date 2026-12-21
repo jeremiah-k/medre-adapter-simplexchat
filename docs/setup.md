@@ -206,8 +206,9 @@ Text attribution, native quote replies, and thread text fallbacks are
 supported: a reply uses a native quote when the retained parent is verified
 in the active profile, and falls back to readable inline text when no usable
 parent exists, subject to destination text budgets and normal delivery
-authority. Attachments, edits, deletions, reactions, typing, and puppeting
-are unsupported. Independent group receipts have separate qualification from
+authority. File transfers are supported in both directions under the runtime
+attachment policy; edits, deletions, reactions, typing, and puppeting are
+unsupported. Independent group receipts have separate qualification from
 direct-contact and worker-death recovery.
 
 ## Options
