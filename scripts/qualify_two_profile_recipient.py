@@ -1146,6 +1146,23 @@ def _check_case_bindings(record: dict[str, Any], errors: list[str]) -> None:
             ):
                 errors.append("file_transfer: refusal predates the oversize send")
             covered_file(refused_ns, "file_transfer refusal")
+        if file_case.get("passed") is True and (
+            file_case.get("received_file_protocol") != "xftp"
+            or not (
+                isinstance(file_ledger, dict) and file_ledger.get("accepted") is True
+            )
+            or not (
+                isinstance(oversize_ledger, dict)
+                and oversize_ledger.get("accepted") is True
+            )
+        ):
+            # The recorded pass must agree with the recorded evidence: a
+            # record whose own protocol or ledgers contradict the pass
+            # claim is refused, so a runner predicate and this gate can
+            # never disagree silently.
+            errors.append(
+                "file_transfer: the recorded pass contradicts the recorded evidence"
+            )
 
 
 def evaluate(
@@ -2438,7 +2455,7 @@ async def run_campaign(
                     "passed": bool(
                         receipt_entry is not None
                         and refusal_entry is not None
-                        and file_protocol == "smp"
+                        and file_protocol == "xftp"
                         and file_ledger.get("accepted") is True
                         and oversize_ledger.get("accepted") is True
                     ),

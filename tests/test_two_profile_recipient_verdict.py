@@ -781,6 +781,27 @@ def test_durable_file_identities_are_required():
     )
 
 
+def test_recorded_pass_must_match_the_recorded_evidence():
+    """A pass claim contradicting its own evidence is refused.
+
+    The recorded pass and the gate must never disagree silently: a record
+    whose protocol, ledger acceptance, or ledger identity contradicts the
+    pass claim cannot ship green through the offline gate.
+    """
+    record = qualified_record()
+    record["cases"]["file_transfer"]["ledger"]["accepted"] = False
+    assert any(
+        "the recorded pass contradicts the recorded evidence" in reason
+        for reason in validate(record)
+    )
+    record["cases"]["file_transfer"]["ledger"]["accepted"] = True
+    record["cases"]["file_transfer"]["received_file_protocol"] = "smp"
+    assert any(
+        "the recorded pass contradicts the recorded evidence" in reason
+        for reason in validate(record)
+    )
+
+
 def test_file_transfer_requires_the_xftp_path():
     record = qualified_record()
     record["cases"]["file_transfer"]["received_file_protocol"] = "smp"
