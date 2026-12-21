@@ -38,7 +38,11 @@ def _missing_staged_sources(ledger: Path) -> frozenset[str]:
     if not ledger.is_file():
         return frozenset()
     try:
-        connection = sqlite3.connect(f"file:{ledger}?mode=ro", uri=True)
+        # A file URI must percent-encode the path: a state directory whose
+        # name carries characters a URI reserves (`?`, `#`, `%`, spaces)
+        # would otherwise truncate or split the path at the reserved
+        # character and read a nonexistent ledger.
+        connection = sqlite3.connect(ledger.resolve().as_uri() + "?mode=ro", uri=True)
         try:
             rows = connection.execute(
                 "SELECT staged_path FROM handoffs WHERE staged_path IS NOT NULL"

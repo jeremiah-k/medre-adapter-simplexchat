@@ -129,6 +129,26 @@ def test_missing_staged_source_refuses_capture(tmp_path):
     assert any("repair or clear" in note for note in coverage.notes)
 
 
+def test_uri_hostile_state_dir_still_cross_checks_the_ledger(tmp_path):
+    """A state directory needing URI percent-encoding still cross-checks.
+
+    The ledger opens through a percent-encoded file URI: characters a URI
+    reserves (`?`, `#`, `%`, spaces) in the state directory's name neither
+    fail the read nor degrade it into a false unreadable-ledger refusal —
+    the missing staged source the ledger names stays the refusal's
+    subject.
+    """
+    root = tmp_path / "state dir#with?special%chars"
+    root.mkdir(parents=True)
+    missing = root / "attachments" / "snd" / "cafe" / "report.bin"
+    _handoff_ledger(root / "handoffs.sqlite", [str(missing)])
+    coverage = declaration().coverage(_settings(root), adapter_id="main")
+    assert coverage.state_class == "unsupported"
+    assert any(
+        "no longer exist" in note and "report.bin" in note for note in coverage.notes
+    )
+
+
 def test_present_staged_source_stays_selected(tmp_path):
     staged = _write(tmp_path / "attachments" / "snd" / "cafe" / "report.bin")
     _handoff_ledger(tmp_path / "handoffs.sqlite", [str(staged)])
