@@ -115,6 +115,11 @@ def test_malformed_file_fields_do_not_decode(tmp_path):
     assert run(no_path) is None
     bad_text = completed_file(43, path=tmp_path / "f", text="bad\x00caption")
     assert run(bad_text) is None
+    shapeless = completed_file(47, path=tmp_path / "f")
+    shapeless["file"] = []
+    # A carrier whose file field is not an object is rejected before the
+    # completion check instead of raising on its status and source reads.
+    assert run(shapeless) is None
 
 
 def test_caption_exceeding_the_text_budget_still_decodes(tmp_path):

@@ -282,6 +282,12 @@ class SimplexChatCodec:
                 # skip the completion gates — an invitation the runtime
                 # will not fetch still admits honestly.
                 identity = _file_identity(native_file, message.get("type"))
+                if identity is None:
+                    # A carrier without a usable file identity is malformed
+                    # wire data: reject it before the completion check,
+                    # whose status and source reads assume the identity's
+                    # mapping shape.
+                    return None
                 if file_only_reason is None:
                     transfer = _completed_transfer(native_file)
                     file_path = transfer[0] if transfer is not None else None
@@ -290,7 +296,6 @@ class SimplexChatCodec:
                     file_path = None
                 if (
                     content.get("type") != "rcvMsgContent"
-                    or identity is None
                     or (file_only_reason is None and transfer is None)
                     or meta.get("itemEdited") is not False
                     or meta.get("itemDeleted") is not None
