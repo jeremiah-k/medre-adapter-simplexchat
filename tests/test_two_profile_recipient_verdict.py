@@ -175,7 +175,7 @@ def qualified_record():
             "outbox_id": "outbox-f",
             "attempt_number": 1,
         },
-        "received_file_protocol": "smp",
+        "received_file_protocol": "xftp",
         "received_entry": {
             "event_id": "event-rf",
             "event_kind": "message.file",
@@ -741,11 +741,11 @@ def test_file_admission_predating_send_is_refused():
     assert any("admission predates the send" in reason for reason in validate(record))
 
 
-def test_file_transfer_requires_the_smp_path():
+def test_file_transfer_requires_the_xftp_path():
     record = qualified_record()
-    record["cases"]["file_transfer"]["received_file_protocol"] = "xftp"
+    record["cases"]["file_transfer"]["received_file_protocol"] = "smp"
     assert any(
-        "only the inline-SMP transfer path" in reason for reason in validate(record)
+        "only the native-XFTP transfer path" in reason for reason in validate(record)
     )
 
 

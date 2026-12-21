@@ -34,6 +34,21 @@ def test_local_server_requires_numeric_loopback():
             gate._validate_local_server(address)
 
 
+def test_xftp_server_requires_numeric_loopback():
+    for host in ("127.0.0.1", "[::1]"):
+        gate._validate_local_xftp_server(f"xftp://fingerprint=@{host}:15225")
+    for address in (
+        "xftp://fingerprint=@example.com",
+        "xftp://fingerprint=@192.0.2.7",
+        "xftp://fingerprint=@127.0.0.1.evil.test",
+        "xftp://fingerprint=@localhost",
+        "https://127.0.0.1/short-link",
+        "xftp://fingerprint=@127.0.0.1/other-path",
+    ):
+        with pytest.raises(ValueError, match="loopback"):
+            gate._validate_local_xftp_server(address)
+
+
 def test_harness_requires_a_native_full_link_not_https():
     assert gate._full_link(
         {"connLinkContact": {"connFullLink": "simplex:/contact#native"}}

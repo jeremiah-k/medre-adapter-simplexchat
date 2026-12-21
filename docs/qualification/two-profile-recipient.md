@@ -61,7 +61,7 @@ invitation and acceptance) is an explicit campaign step performed through
 the SDK before the production worker processes take over. Provisioning must
 use the server-embedded full connection link; hosted short links are
 refused so the network stays on the selected local server. Both profiles
-must end up with exactly one enabled server, the local one.
+must end up with exactly one enabled server of each kind, the local ones.
 
 ### Local messaging server
 
@@ -103,16 +103,46 @@ non-loopback IPs and hosted HTTPS links. Save the exact `SMP_IMAGE` digest with
 the private campaign run; do not use mutable `latest` tags as published proof. Do not add `--privileged`, host networking or a
 host bind mount to make this run.
 
+The file-transfer case needs an XFTP server beside the messaging server,
+because the pinned SDK's native sender routes group file sends through
+XFTP: without one the sent item never leaves `sndStored`. The same
+container discipline applies — official image, in-memory state mounts,
+unprivileged user, no host binds, one loopback-published port — and the
+storage path the configuration names must exist before `xftp-server start`.
+The XFTP address carries the base64 fingerprint with its padding retained,
+`xftp://<fingerprint>@127.0.0.1:<port>`.
+
+```shell
+XFTP_IMAGE="$(docker image inspect simplexchat/xftp-server:latest --format '{{index .RepoDigests 0}}')"
+docker run -d --name medre-xftp-tier \
+  --user 65534:65534 \
+  --cap-drop ALL \
+  --security-opt no-new-privileges \
+  --tmpfs /etc/opt/simplex-xftp:uid=65534,gid=65534,mode=700 \
+  --tmpfs /var/opt/simplex-xftp:uid=65534,gid=65534,mode=700 \
+  -p 127.0.0.1:15225:15225 \
+  --entrypoint /bin/sh "$XFTP_IMAGE" -c \
+  'xftp-server init --disable-store-log --ip 127.0.0.1 --path /var/opt/simplex-xftp/files --quota 10000000000 >/dev/null 2>&1 \
+   && mkdir -p /var/opt/simplex-xftp/files \
+   && sed -i "s/^port = .*/port = 15225/" /etc/opt/simplex-xftp/file-server.ini \
+   && exec xftp-server start +RTS -N -RTS'
+docker exec medre-xftp-tier cat /etc/opt/simplex-xftp/fingerprint
+# Save the resolved $XFTP_IMAGE digest privately with this campaign's run metadata.
+```
+
+Pass the address as `MEDRE_SIMPLEX_TIER_XFTP_SERVER`.
+
 ```shell
 python scripts/qualify_two_profile_recipient.py --check-sdk
 MEDRE_SIMPLEX_TIER_SERVER="smp://..." \
+MEDRE_SIMPLEX_TIER_XFTP_SERVER="xftp://..." \
 MEDRE_SIMPLEX_TIER_CORE_COMMIT="$CORE_COMMIT" \
 MEDRE_SIMPLEX_TIER_PROVIDER_COMMIT="$PROVIDER_COMMIT" \
 MEDRE_SIMPLEX_TIER_ROOT=/private/campaign-root \
   python -m pytest tests/test_two_profile_recipient.py -m live \
   --junitxml=/private/campaign-root/junit.xml
 # After the campaign and its evidence collection finish:
-docker rm -f -v medre-smp-tier
+docker rm -f -v medre-smp-tier medre-xftp-tier
 ```
 
 The test prints a unique private `run-*/verdict.json` location. A second,
@@ -134,11 +164,13 @@ seam: enabled policy, bounded transfer permits, and verified content
 access. The sender stages under a larger operator budget than the
 recipient enforces, and the oversize refusal is measured against the
 recipient's budget — the same policy knob an operator would set, exercised
-from both sides. The profiles provision only the local SMP server
-(`smpServers`, never `xftpServers`), so file bytes move inline through that
-server and the received item's native `fileProtocol` must read `smp`; a
-transfer shaped for XFTP cannot qualify because no XFTP server exists to
-carry it.
+from both sides. The profiles provision only local servers (`smpServers`
+for messaging and `xftpServers` for file chunks), and the pinned SDK's
+native group send is XFTP-shaped: the sent item leaves `sndStored` only
+once an XFTP server carries its encrypted chunks, and the received item's
+native `fileProtocol` must read `xftp`; an inline-SMP transfer cannot
+qualify because the native sender never selects it for a group
+`fileSource` send at the pinned SDK.
 
 The tier fails rather than skips when started without a complete campaign
 environment. Raw traces, links, server addresses and profile databases stay

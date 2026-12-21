@@ -130,8 +130,11 @@ FILE_REFUSAL_KEYS = {
 }
 # Campaign attachment policy. The sender may stage large files; the
 # recipient's smaller budget is what the oversize refusal measures against.
-# The profiles provision no XFTP servers, so file bytes ride the one local
-# SMP server inline (native ``fileProtocol`` "smp"); an XFTP-shaped
+# The pinned SDK's native sender routes group file sends through XFTP, and
+# without an XFTP server the item never leaves ``sndStored`` (verified
+# against the installed core-7.1.3.0), so the profiles provision one local
+# XFTP server for file chunks beside the local SMP messaging server, and
+# the received item's ``fileProtocol`` must read "xftp"; an inline-SMP
 # transfer cannot qualify.
 SENDER_ATTACHMENT_BUDGET_BYTES = 8 * 1024 * 1024
 RECIPIENT_ATTACHMENT_BUDGET_BYTES = 1024 * 1024
@@ -1020,9 +1023,9 @@ def _check_case_bindings(record: dict[str, Any], errors: list[str]) -> None:
         file_ledger = file_case.get("ledger")
         if isinstance(file_ledger, dict) and file_ledger.get("channel") != target:
             errors.append("file_transfer: ledger identity disagrees with the target")
-        if file_case.get("received_file_protocol") != "smp":
+        if file_case.get("received_file_protocol") != "xftp":
             errors.append(
-                "file_transfer: qualification covers only the inline-SMP transfer path"
+                "file_transfer: qualification covers only the native-XFTP transfer path"
             )
         receipt = file_case.get("received_entry")
         if not isinstance(receipt, dict):
@@ -1228,6 +1231,29 @@ def _validate_local_server(server: str) -> None:
         or (port is not None and not 1 <= port <= 65535)
     ):
         raise ValueError("The SMP server must use a numeric loopback address")
+
+
+def _validate_local_xftp_server(server: str) -> None:
+    """This one-host tier permits only numeric loopback XFTP endpoints."""
+    if not isinstance(server, str) or any(ch.isspace() for ch in server):
+        raise ValueError("The XFTP server must use a numeric loopback address")
+    try:
+        parsed = urlsplit(server)
+        address = ipaddress.ip_address(parsed.hostname or "")
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("The XFTP server must use a numeric loopback address") from exc
+    if (
+        parsed.scheme != "xftp"
+        or not address.is_loopback
+        or not parsed.username
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or (port is not None and not 1 <= port <= 65535)
+    ):
+        raise ValueError("The XFTP server must use a numeric loopback address")
 
 
 def _sha256(text: str) -> str:
@@ -1483,9 +1509,9 @@ class SimpleCheckpoint:
 
 
 async def _provision_profile(
-    prefix: Path, key: str, tag: str, server: str
+    prefix: Path, key: str, tag: str, server: str, xftp_server: str
 ) -> tuple[Any, int]:
-    """Create one dedicated profile restricted to the operator's local server.
+    """Create one dedicated profile restricted to the operator's local servers.
 
     Provisioning is an explicit campaign step per the hardware lab procedure;
     the production worker processes take the profiles over afterwards.
@@ -1510,6 +1536,16 @@ async def _provision_profile(
         ]
         if enabled != [server]:
             raise RuntimeError("The profile must use exactly the local server")
+        await api.send_chat_cmd(f"/xftp {xftp_server}")
+        file_state = await api.send_chat_cmd("/xftp")
+        file_enabled = [
+            entry["server"]
+            for operator in file_state["userServers"]
+            for entry in operator["xftpServers"]
+            if entry.get("enabled")
+        ]
+        if file_enabled != [xftp_server]:
+            raise RuntimeError("The profile must use exactly the local XFTP server")
         return api, int(user["userId"])
     except BaseException:
         await api.close()
@@ -1787,6 +1823,7 @@ async def _wait_until(predicate: Any, timeout_s: float) -> None:
 async def run_campaign(
     *,
     server: str,
+    xftp_server: str,
     root: Path,
     expected_core_commit: str,
     expected_provider_commit: str,
@@ -1809,6 +1846,7 @@ async def run_campaign(
     from medre.adapters.simplexchat.session import SimplexChatSession
 
     _validate_local_server(server)
+    _validate_local_xftp_server(xftp_server)
     run_id = secrets.token_hex(6)
     root = Path(root)
     await asyncio.to_thread(root.mkdir, 0o700, True, True)
@@ -1878,11 +1916,15 @@ async def run_campaign(
     sender_digests: dict[str, str] = {}
     async with AsyncExitStack() as provision_cleanup:
         sender_api, sender_user = await _provision_profile(
-            profiles / "sender" / "profile", key_sender, sender_tag, server
+            profiles / "sender" / "profile", key_sender, sender_tag, server, xftp_server
         )
         provision_cleanup.push_async_callback(sender_api.close)
         recipient_api, recipient_user = await _provision_profile(
-            profiles / "recipient" / "profile", key_recipient, recipient_tag, server
+            profiles / "recipient" / "profile",
+            key_recipient,
+            recipient_tag,
+            server,
+            xftp_server,
         )
         provision_cleanup.push_async_callback(recipient_api.close)
         target_group = await sender_api.api_new_group(
@@ -2138,7 +2180,7 @@ async def run_campaign(
         # production transfer path plus one over-budget file the recipient
         # must refuse descriptor-only. Byte identity compares the staged
         # bytes with the recipient's durable admission; the received item's
-        # native protocol must stay "smp".
+        # native protocol must stay "xftp".
         file_lifecycle: dict[str, Any] = {
             "pid": None,
             "ready_ns": None,
