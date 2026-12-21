@@ -10,6 +10,7 @@ start a transfer, and which failures defer the record versus admit
 descriptor-only.
 """
 
+import asyncio
 from pathlib import Path
 
 from conftest import (
@@ -336,6 +337,36 @@ async def test_lying_encrypted_source_admits_oversized_without_a_read(tmp_path):
         # outlive it.
         assert session.read_calls[0]["file_key"] == "AQ=="
         await wait_until(lambda: not at_rest.exists())
+    finally:
+        await stopped(adapter)
+
+
+async def test_deferred_read_refuses_the_poll_without_stopping_the_owner(tmp_path):
+    """One slow attachment read degrades the drain instead of stopping it.
+
+    A contained read whose deadline expired keeps the worker's serial
+    loop busy until its late reply lands, and the session refuses
+    non-contained polls meanwhile. The drain must not answer that
+    refusal by stopping the owner: it stays degraded, and the next cycle
+    after the reply retires the read resumes the bounded retry path.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    at_rest = str(tmp_path / "state" / "attachments" / "rcv" / "36-7")
+    session.files_by_path[at_rest] = PAYLOAD
+    await started(adapter, ctx)
+    try:
+        session.late_awaits.add("0" * 32)
+        session.refuse_events = True
+        session.incoming_event(file_complete_event(36, path=at_rest))
+        await wait_until(lambda: adapter.state == "degraded")
+        await asyncio.sleep(0.05)
+        assert not session.closed  # the owner survived the refused polls
+        # The late reply retires the read; the queued record admits.
+        session.late_awaits.clear()
+        session.refuse_events = False
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        _, _, attachment = admitted_event(ctx)
+        assert attachment is not None and attachment.data == PAYLOAD
     finally:
         await stopped(adapter)
 

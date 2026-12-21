@@ -17,7 +17,7 @@ from medre.core.ingress.content import (
 from medre.core.rendering.renderer import RenderingResult
 
 from medre.adapters.simplexchat.config import SimplexChatConfig
-from medre.adapters.simplexchat.session import SessionError
+from medre.adapters.simplexchat.session import SessionError, SessionUnavailable
 
 NOW = datetime(2026, 10, 18, tzinfo=timezone.utc)
 
@@ -355,6 +355,15 @@ class NativeSession:
         self.pending_files = {}
         self.files_by_path = {}
         self.fail_receive = False
+        # The session surface the drain loop consults around refusals:
+        # liveness for the degrade-vs-stop decision, and the late-await
+        # marker that refuses non-contained polls.
+        self.failed = False
+        self.process = SimpleNamespace(returncode=None)
+        self.late_awaits: set[str] = set()
+        # When set, the events poll refuses pre-wire like a session with a
+        # late contained read outstanding.
+        self.refuse_events = False
         self.fail_read = False
         self.receive_calls = []
         self.read_calls = []
@@ -383,6 +392,13 @@ class NativeSession:
             ), "History recovery must finish before reception starts"
             return await self.history_page(args)
         if op == "events":
+        if op == "events":
+            if self.refuse_events:
+                # The real session refuses non-contained polls pre-wire
+                # while a contained read's late reply is outstanding.
+                raise SessionUnavailable(
+                    "SimpleX session awaits a contained command's late reply"
+                )
             result, self.events = self.events, []
             return result
         if op == "file_status":

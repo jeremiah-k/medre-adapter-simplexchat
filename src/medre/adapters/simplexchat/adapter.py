@@ -1778,6 +1778,24 @@ class SimplexChatAdapter(AdapterContract):
                         time.monotonic() + _STAGED_SWEEP_SECONDS
                     )
                     await self._sweep_staged_sends(session)
+            except SessionUnavailable:
+                if (
+                    not session.failed
+                    and session.process is not None
+                    and session.process.returncode is None
+                    and session.late_awaits
+                ):
+                    # The poll was refused before any command bytes: a
+                    # contained read's late reply still owns the worker's
+                    # serial loop. One slow attachment read must not stop
+                    # the owner — stay degraded and let the poll interval
+                    # bring the next cycle, by which time the reply may
+                    # have retired the read and unblocked the queue.
+                    self._set_state("degraded", epoch=epoch)
+                else:
+                    self._set_state("failed", epoch=epoch)
+                    await session.stop()
+                    return
             except (SessionError, AdapterPermanentError):
                 self._set_state("failed", epoch=epoch)
                 await session.stop()
