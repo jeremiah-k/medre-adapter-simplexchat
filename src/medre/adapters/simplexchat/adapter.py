@@ -206,13 +206,17 @@ def _record_item_id(record: Any) -> int | None:
 _RCV_TRANSFER_IN_FLIGHT = frozenset({"rcvAccepted", "rcvTransfer"})
 
 
-def _staged_filename(descriptor_name: str) -> str:
+def _staged_filename(descriptor_name: str | None) -> str:
     """Sanitize one descriptor filename into the staged basename.
 
     The pinned sender derives the recipient-visible name from the staged
     path's final component (``takeFileName``), so the basename must carry
     the descriptor's name without path separators or control characters.
+    A retained descriptor may omit its filename; the native send still
+    needs a basename, so absent or empty names take the stable fallback.
     """
+    if not descriptor_name:
+        return "attachment.bin"
     name = descriptor_name.replace("\\", "/").rsplit("/", 1)[-1]
     name = "".join(c if c.isalnum() or c in " .-_" else "_" for c in name)
     return name.strip(" ._")[:120] or "attachment.bin"
@@ -1964,6 +1968,7 @@ class SimplexChatAdapter(AdapterContract):
         # and the refusal must not strand a reservation.
         media = "attachment" in result.payload
         content_ref: str | None = None
+        attachment_filename: str | None = None
         if media:
             descriptor = attachment_descriptor_from_event_payload(result.payload)
             if descriptor is None or not descriptor.retained:
@@ -1974,6 +1979,7 @@ class SimplexChatAdapter(AdapterContract):
                 )
                 raise AdapterPermanentError(f"attachment_unavailable:{reason}")
             content_ref = descriptor.content_ref
+            attachment_filename = descriptor.filename
             seam = self.ctx.attachments if self.ctx is not None else None
             if seam is None or not seam.policy.enabled:
                 raise AdapterPermanentError("attachment_unavailable:policy_disabled")
@@ -2036,7 +2042,7 @@ class SimplexChatAdapter(AdapterContract):
                             seam, result.event_id, content_ref
                         )
                         staging = await self._stage_attachment(
-                            stored.data, descriptor.filename
+                            stored.data, attachment_filename
                         )
                     except AttachmentContentUnavailableError as exc:
                         self.ledger.release(provenance)
@@ -2198,7 +2204,7 @@ class SimplexChatAdapter(AdapterContract):
             raise AdapterPermanentError("attachment_unavailable:oversized")
         return stored
 
-    async def _stage_attachment(self, data: bytes, filename: str) -> Path:
+    async def _stage_attachment(self, data: bytes, filename: str | None) -> Path:
         """Write retained bytes to one private staging file for the native send.
 
         Each send stages under its own private directory, so the pinned

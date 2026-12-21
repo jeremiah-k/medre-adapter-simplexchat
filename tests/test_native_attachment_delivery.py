@@ -261,6 +261,38 @@ async def test_deliver_oversized_belt_keeps_its_reason_and_releases(tmp_path):
         adapter.ledger.close()
 
 
+async def test_deliver_unnamed_retained_file_uses_the_fallback_basename(tmp_path):
+    """A retained descriptor without a filename still stages a native basename.
+
+    The staged path's final component becomes the recipient-visible file
+    name, so an unnamed content-addressed attachment uses the stable
+    ``attachment.bin`` fallback instead of failing on a missing name.
+    """
+    seam = attachment_seam(content=stored_content_stub(b"ABCD"))
+    adapter, session, ctx = live_adapter(tmp_path, seam)
+    try:
+        result = media_result(
+            **{
+                ATTACHMENT_PAYLOAD_KEY: {
+                    "kind": "file",
+                    "size_bytes": 4,
+                    "content_ref": CONTENT_REF,
+                }
+            }
+        )
+        handoff = await adapter.deliver(result)
+        (call,) = session.sent_files
+        staging = Path(call["file_path"])
+        assert staging.name == "attachment.bin"
+        assert await asyncio.to_thread(staging.read_bytes) == b"ABCD"
+        ((_, _, _, native_id, staged),) = adapter.ledger.staged_handoffs()
+        assert staged == str(staging)
+        assert native_id.endswith(":item:100")
+        assert handoff.native_message_id.endswith(":item:100")
+    finally:
+        adapter.ledger.close()
+
+
 class GatedContent:
     """Content access that blocks inside the load until the test releases it."""
 
