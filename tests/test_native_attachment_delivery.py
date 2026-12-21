@@ -938,7 +938,11 @@ async def test_idle_cycle_sweep_releases_a_completed_source_without_restart(
         # The pinned sender finished with the source mid-session: the
         # next idle sweep reclaims it without a restart.
         session.rows = [sent_item(100, status="sndComplete")]
-        await wait_until(lambda: not os.path.exists(staging))
+        # The sweep removes the source inside one awaited rmtree, so its
+        # file can vanish before the row clears; the release contract —
+        # not a mid-removal file observation — is the deterministic wait.
+        await wait_until(lambda: not adapter.ledger.staged_handoffs())
+        assert not await asyncio.to_thread(os.path.exists, staging)
         assert adapter.ledger.staged_handoffs() == []
         assert adapter.outbound_staged_swept == 1
     finally:
