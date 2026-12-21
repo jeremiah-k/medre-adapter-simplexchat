@@ -91,6 +91,9 @@ async def test_completed_transfer_admits_verified_plaintext_bytes(tmp_path):
         assert descriptor.size_bytes == 64
         # The worker read is bounded one byte past the policy cap.
         assert session.read_calls[0]["cap"] == 1024
+        await wait_until(lambda: adapter.inbox.contains("group:1", 20))
+        # File admissions are processed IDs, never created-message evidence.
+        assert not adapter.inbox.created_seen("group:1", 20)
     finally:
         await stopped(adapter)
 
@@ -114,6 +117,45 @@ async def test_invitation_within_budget_accepts_then_reads(tmp_path):
         assert event.source_native_ref.native_message_id.endswith("item:21")
         # The at-rest scratch copy is discarded once core owns the bytes.
         await wait_until(lambda: not Path(destination).exists())
+    finally:
+        await stopped(adapter)
+
+
+@pytest.mark.parametrize(
+    "max_attachment_bytes,reason",
+    [(None, "policy_disabled"), (8, "oversized")],
+)
+async def test_refused_invitation_admits_once_and_records_the_item(
+    tmp_path, max_attachment_bytes, reason
+):
+    """Policy-refused invitations consume their item id exactly once.
+
+    Disabled and oversized invitations admit a descriptor-only file event,
+    so the consumed ID must enter the inbox ledger after durable admission:
+    a redelivered invitation must not admit a second event, and a restart
+    must not replay the consumed row.
+    """
+    root = tmp_path / reason
+    root.mkdir()
+    seam = (
+        None
+        if max_attachment_bytes is None
+        else attachment_seam(max_attachment_bytes=max_attachment_bytes)
+    )
+    adapter, session, ctx = make_adapter(root, seam)
+    await started(adapter, ctx)
+    try:
+        session.incoming(file_item(22))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, _, attachment = admitted_event(ctx)
+        assert attachment is None
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+        assert descriptor.unavailable_reason == reason
+        assert adapter.inbox.contains("group:1", 22)
+        # A redelivered invitation row is already consumed.
+        session.incoming(file_item(22))
+        await wait_until(lambda: not session.events)
+        assert ctx.admit_inbound.await_count == 1
     finally:
         await stopped(adapter)
 
@@ -519,6 +561,38 @@ async def test_policy_disabled_completed_transfer_discards_its_scratch(tmp_path)
         assert descriptor.unavailable_reason == "policy_disabled"
         # The descriptor-only admission consumes the record; the at-rest
         # copy the runtime will never read does not outlive it.
+        await wait_until(lambda: not at_rest.exists())
+    finally:
+        await stopped(adapter)
+
+
+async def test_failed_admission_keeps_scratch_and_writes_no_record(tmp_path):
+    """A failed attachment admission stays retryable with its source intact.
+
+    The at-rest receive scratch is discarded only after durable admission,
+    and no processed ID is written before it: a storage failure keeps the
+    resumable file and leaves the same canonical event retryable, which
+    then discards the scratch after the successful admission.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    at_rest = tmp_path / "state" / "attachments" / "rcv" / "38-7"
+    at_rest.parent.mkdir(parents=True, exist_ok=True)
+    at_rest.write_bytes(PAYLOAD)
+    session.files_by_path[str(at_rest)] = PAYLOAD
+    await started(adapter, ctx)
+    try:
+        ctx.admit_inbound.side_effect = RuntimeError("storage unavailable")
+        session.incoming_event(file_complete_event(38, path=str(at_rest)))
+        await wait_until(lambda: adapter.admission_failures >= 1)
+        assert not adapter.inbox.contains("group:1", 38)
+        assert at_rest.exists()
+        ctx.admit_inbound.side_effect = None
+        await wait_until(lambda: ctx.admit_inbound.await_count == 2)
+        first = ctx.admit_inbound.await_args_list[0]
+        second = ctx.admit_inbound.await_args_list[1]
+        assert second.args[0].event_id == first.args[0].event_id
+        assert second.kwargs["attachment"].data == PAYLOAD
+        await wait_until(lambda: adapter.inbox.contains("group:1", 38))
         await wait_until(lambda: not at_rest.exists())
     finally:
         await stopped(adapter)

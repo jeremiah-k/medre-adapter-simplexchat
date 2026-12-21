@@ -1239,7 +1239,10 @@ class SimplexChatAdapter(AdapterContract):
             # transfer whose completion arrives as its own record.
             # Recovered rows never trigger transfers and never admit, so a
             # later completed transfer admits cleanly under the same
-            # canonical identity.
+            # canonical identity. A descriptor-only admission records its
+            # consumed ID, so a redelivered invitation cannot admit twice.
+            if inbox.contains(channel, item_id):
+                return None
             if provenance != "live":
                 return None
             return await self._admit_invitation(
@@ -1285,7 +1288,7 @@ class SimplexChatAdapter(AdapterContract):
                 # directory is scratch either way; a failed admission
                 # leaves it in place for the replaying record.
                 await asyncio.to_thread(discard.unlink, True)
-            if kind is None or carry_created:
+            if event.event_kind == "message.created" or carry_created:
                 # Created-admission evidence: only a decoded, admitted
                 # message.created proves prior visibility. Codec-excluded
                 # rows and baseline-suppressed history stay processed IDs
@@ -1397,7 +1400,15 @@ class SimplexChatAdapter(AdapterContract):
         """
         codec = self.codec
         ctx = self.ctx
-        if codec is None or ctx is None or ctx.admit_inbound is None:
+        inbox = self.inbox
+        session = self.session
+        if (
+            codec is None
+            or ctx is None
+            or ctx.admit_inbound is None
+            or inbox is None
+            or session is None
+        ):
             raise AdapterPermanentError("SimpleX ingress is not started")
         seam = ctx.attachments
         reason: str | None
@@ -1417,6 +1428,11 @@ class SimplexChatAdapter(AdapterContract):
                 return None
             self.inbound_attachment_unavailable += 1
             await ctx.admit_inbound(event, "live")
+            # The descriptor-only admission consumes the native record, so
+            # record its processed ID only after durable admission: a failed
+            # admission stays retryable and a redelivered invitation cannot
+            # admit a second time.
+            inbox.admitted(channel, item_id)
             return item_id
         # Receipt-time eligibility: the completed transfer admits only if
         # this row decodes. The invitation row carries the same identity,
@@ -1432,7 +1448,7 @@ class SimplexChatAdapter(AdapterContract):
         file_id = native_file.get("fileId")
         destination = self._transfer_destination(item_id, file_id)
         try:
-            outcome = await self.session.call(
+            outcome = await session.call(
                 "receive_file",
                 file_id=file_id,
                 destination=str(destination),
