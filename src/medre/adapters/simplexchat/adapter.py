@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import shutil
 import time
 from collections.abc import Callable, Mapping
@@ -239,20 +240,112 @@ async def _release_after_read(
         await permit_cm.__aexit__(None, None, None)
 
 
+async def _release_after_native_read(
+    read_task: asyncio.Future[Any],
+    permit_cm: contextlib.AbstractAsyncContextManager[None],
+    session: Any,
+) -> None:
+    """Release one inbound-read permit only after the native read stops.
+
+    The worker replies only after its read finishes, so a landed reply
+    proves completion; a contained deadline instead retires the call
+    while the worker can still be executing the read. The reaper awaits
+    the read task, then holds the permit until the session's late awaits
+    retire — every retired contained read's reply has landed or been
+    lost — or until the worker is confirmed gone, whichever comes first.
+    The wait is bounded two ways: the worker-side read deadline bounds a
+    healthy worker's reply, and a worker whose late await never retires
+    trips the drain's late-reply grace (`_late_reply_grace_seconds`,
+    `_LATE_REPLY_GRACE_TIMEOUTS * command_timeout + transfer_timeout`),
+    whose stuck-read path stops the session — `SimplexChatSession.stop`
+    marks the session failed and terminates the process — which breaks
+    this loop and releases the permit. The concurrency cap therefore
+    keeps counting a read that is still executing without ever holding
+    one indefinitely.
+    """
+    try:
+        await read_task
+    except Exception:  # nosec B110 - the stalled result is discarded
+        pass
+    try:
+        while (
+            session.late_awaits
+            and not session.failed
+            and (session.process is None or session.process.returncode is None)
+        ):
+            # The session's wake event fires on reader activity; the
+            # short timeout keeps the poll bounded even without one, and
+            # the worker-side read deadline bounds the whole wait.
+            try:
+                await asyncio.wait_for(asyncio.shield(session.wake.wait()), 0.05)
+            except TimeoutError:
+                pass
+    finally:
+        await permit_cm.__aexit__(None, None, None)
+
+
+def _truncate_utf8(name: str, limit: int) -> str:
+    """Cut *name* to at most *limit* UTF-8 bytes on a character boundary."""
+    encoded = name.encode("utf-8")
+    if len(encoded) <= limit:
+        return name
+    return encoded[:limit].decode("utf-8", errors="ignore")
+
+
+_STAGED_BASENAME_MAX_BYTES = 200
+
+
 def _staged_filename(descriptor_name: str | None) -> str:
     """Sanitize one descriptor filename into the staged basename.
 
     The pinned sender derives the recipient-visible name from the staged
     path's final component (``takeFileName``), so the basename must carry
     the descriptor's name without path separators or control characters.
-    A retained descriptor may omit its filename; the native send still
-    needs a basename, so absent or empty names take the stable fallback.
+    Filesystem components bound names by encoded bytes (255 on common
+    systems), not characters, so the sanitized name is truncated at a
+    character boundary inside that byte budget — a name the descriptor
+    legitimately carried cannot make staging fail with ``ENAMETOOLONG``
+    and pin every retry of the send. A retained descriptor may omit its
+    filename; the native send still needs a basename, so absent or empty
+    names take the stable fallback.
     """
     if not descriptor_name:
         return "attachment.bin"
     name = descriptor_name.replace("\\", "/").rsplit("/", 1)[-1]
     name = "".join(c if c.isalnum() or c in " .-_" else "_" for c in name)
-    return name.strip(" ._")[:120] or "attachment.bin"
+    name = _truncate_utf8(name.strip(" ._"), _STAGED_BASENAME_MAX_BYTES)
+    return name.strip(" ._") or "attachment.bin"
+
+
+def _write_durable(path: Path, data: bytes) -> None:
+    """Write *data* and flush it and its directory entries to storage.
+
+    The staged source outlives the send: the native sender stores the
+    path and reads the file from its background transfer worker, and an
+    accepted handoff bars resubmission, so the staged bytes must survive
+    a host crash the same way the accepted native state does. The file's
+    contents and every directory entry that names them — the private
+    staging directory, its `snd` parent, the `attachments` parent the
+    first send creates, and the state directory rooting the tree — are
+    synchronized before the path is recorded or handed to the native
+    send; skipping a created level leaves the subtree reachable only
+    through an unsynced entry.
+    """
+    with open(path, "wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+    for directory in (
+        path.parent,
+        path.parent.parent,
+        path.parent.parent.parent,
+        path.parent.parent.parent.parent,
+    ):
+        descriptor = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 class SimplexChatAdapter(AdapterContract):
@@ -292,6 +385,7 @@ class SimplexChatAdapter(AdapterContract):
         self.pending_edit_drops = 0
         self.inbound_attachment_retained = 0
         self.inbound_attachment_unavailable = 0
+        self.inbound_scratch_cleanup_failures = 0
         self.inbound_attachment_deferred = 0
         self.outbound_attachment_transfers = 0
         self.outbound_staged_swept = 0
@@ -303,6 +397,13 @@ class SimplexChatAdapter(AdapterContract):
         # session's late awaits retire, since the worker writes the spill
         # before its late reply arrives.
         self._spill_reclaims: set[str] = set()
+        # Reads whose spill write may still land — the outer transfer
+        # timeout can fire before the contained deadline retires the
+        # command, while the session's late awaits are still empty. The
+        # final narrowing pass waits for these writers to stop, since the
+        # unlink of an absent file proves nothing about a write that may
+        # still land.
+        self._active_spill_reads: set[asyncio.Future[Any]] = set()
         # Reapers holding transfer permits past their waiter's deadline or
         # cancellation until the stalled read actually stops. Only a
         # strong set keeps them alive long enough to release.
@@ -1325,8 +1426,19 @@ class SimplexChatAdapter(AdapterContract):
                 # and a terminal unavailable descriptor will never read
                 # them. The at-rest native copy under the adapter's state
                 # directory is scratch either way; a failed admission
-                # leaves it in place for the replaying record.
-                await asyncio.to_thread(discard.unlink, True)
+                # leaves it in place for the replaying record. Removal is
+                # best-effort: admission already succeeded, so a deletion
+                # refusal must not skip the processed-ID write and strand
+                # this record on the same failed unlink every retry — the
+                # scratch file stays behind under the state directory.
+                try:
+                    await asyncio.to_thread(discard.unlink, True)
+                except OSError as exc:
+                    self.inbound_scratch_cleanup_failures += 1
+                    if self.ctx is not None:
+                        self.ctx.logger.warning(
+                            "simplexchat kept receive scratch %s: %s", discard, exc
+                        )
             if event.event_kind == "message.created" or carry_created:
                 # Created-admission evidence: only a decoded, admitted
                 # message.created proves prior visibility. Codec-excluded
@@ -1403,10 +1515,49 @@ class SimplexChatAdapter(AdapterContract):
         return at_rest if owned else None
 
     def _reap_after_read(self, read_task: asyncio.Future[Any], permit_cm: Any) -> None:
-        """Hand one held permit to a reaper until the actual read stops."""
+        """Hand one held permit to a reaper until the actual load stops."""
         reaper = asyncio.ensure_future(_release_after_read(read_task, permit_cm))
         reaper.add_done_callback(self._stalled_transfers.discard)
         self._stalled_transfers.add(reaper)
+
+    def _reap_after_native_read(
+        self, read_task: asyncio.Future[Any], permit_cm: Any
+    ) -> None:
+        """Hand one held permit to a reaper until the native read retires."""
+        reaper = asyncio.ensure_future(
+            _release_after_native_read(read_task, permit_cm, self.session)
+        )
+        reaper.add_done_callback(self._stalled_transfers.discard)
+        self._stalled_transfers.add(reaper)
+
+    async def _narrow_spill_reclaims(self, session: SimplexChatSession) -> None:
+        """Run the final unlink pass when no late write can still land.
+
+        The worker writes its spill before replying, so every spill a
+        retired contained read could write has landed once no late await
+        remains and no tracked writer is still running; the pass then
+        narrows the tracking set to the paths whose removal failed. A
+        pass that runs while a writer or a late await remains keeps every
+        tracked path for the next cycle instead.
+        """
+        if (
+            self._spill_reclaims
+            and not session.late_awaits
+            and not self._active_spill_reads
+        ):
+            self._spill_reclaims = await asyncio.to_thread(self._unlink_spills)
+
+    def _track_spill_writer(self, read_task: asyncio.Future[Any], spill: Path) -> None:
+        """Track one spill whose writer may still land a late write.
+
+        The timed-out or failed read stays registered until its task
+        finishes, so the drain's narrowing passes cannot drop the path
+        from tracking while the write that may land behind it is still
+        possible.
+        """
+        self._spill_reclaims.add(str(spill))
+        self._active_spill_reads.add(read_task)
+        read_task.add_done_callback(self._active_spill_reads.discard)
 
     def _unlink_spills(self) -> set[str]:
         """Best-effort reclamation of spills a late worker write may create.
@@ -1633,6 +1784,7 @@ class SimplexChatAdapter(AdapterContract):
         spill = spill_dir / uuid4().hex
         permit_cm = seam.permits.acquire()
         held = False
+        replied = False
         try:
             try:
                 await permit_cm.__aenter__()
@@ -1656,6 +1808,7 @@ class SimplexChatAdapter(AdapterContract):
                 reply = await asyncio.wait_for(
                     asyncio.shield(read_task), timeout=timeout
                 )
+                replied = True
             except TimeoutError:
                 # The deadline cancels the waiter, not the read: the worker
                 # stays inside the native read and writes its spill before
@@ -1665,8 +1818,8 @@ class SimplexChatAdapter(AdapterContract):
                 # spill path joins the reclaim set for the drain and stop
                 # passes, which alone can retire it.
                 held = False
-                self._reap_after_read(read_task, permit_cm)
-                self._spill_reclaims.add(str(spill))
+                self._reap_after_native_read(read_task, permit_cm)
+                self._track_spill_writer(read_task, spill)
                 return self._defer_or_exhaust(
                     event, holder, provenance, "attachment transfer timed out", discard
                 )
@@ -1674,8 +1827,8 @@ class SimplexChatAdapter(AdapterContract):
                 # Shutdown cancellation also leaves the read running: hand
                 # it the permit exactly as on deadline, then propagate.
                 held = False
-                self._reap_after_read(read_task, permit_cm)
-                self._spill_reclaims.add(str(spill))
+                self._reap_after_native_read(read_task, permit_cm)
+                self._track_spill_writer(read_task, spill)
                 raise
             outcome = reply.get("outcome") if isinstance(reply, Mapping) else None
             if outcome == "missing":
@@ -1700,14 +1853,32 @@ class SimplexChatAdapter(AdapterContract):
                 )
             data = await asyncio.to_thread(spill.read_bytes)
         except (SessionError, ValueError, OSError) as exc:
-            self._spill_reclaims.add(str(spill))
+            self._track_spill_writer(read_task, spill)
             return self._defer_or_exhaust(
                 event, holder, provenance, f"attachment read failed: {exc}", discard
             )
         finally:
             if held:
-                await permit_cm.__aexit__(None, None, None)
-            await asyncio.to_thread(spill.unlink, True)
+                # The worker replies only after the native read stops, so
+                # a landed reply proves the read finished; a contained
+                # deadline instead retires the call while the worker may
+                # still be executing it. The permit then joins the reaper,
+                # which releases it only once the session's late awaits
+                # retire or the worker is confirmed gone.
+                if replied:
+                    await permit_cm.__aexit__(None, None, None)
+                else:
+                    held = False
+                    self._reap_after_native_read(read_task, permit_cm)
+            try:
+                await asyncio.to_thread(spill.unlink, True)
+            except OSError:
+                # A spill whose removal failed joins the reclaim set: the
+                # drain re-unlinks tracked paths every cycle, so the read
+                # already admitted while the file cannot outlive the
+                # adapter on a later pass — and a failed unlink here can
+                # never mask the decision this fetch returned.
+                self._spill_reclaims.add(str(spill))
         content = InboundAttachmentContent(data=data, declared_size=declared_size)
         self.inbound_attachment_retained += 1
         return event, content, discard
@@ -1875,10 +2046,10 @@ class SimplexChatAdapter(AdapterContract):
                 # late read remains, and tracking narrows to its failures
                 # only behind that pass: an unremovable path stays
                 # tracked for the next pass.
-                if not session.late_awaits:
-                    self._spill_reclaims = await asyncio.to_thread(self._unlink_spills)
-                else:
+                if session.late_awaits or self._active_spill_reads:
                     await asyncio.to_thread(self._unlink_spills)
+                else:
+                    await self._narrow_spill_reclaims(session)
             try:
                 # The native queue drains every cycle, deferrals included:
                 # a head edit held for an unverified lookup must not stop
@@ -1897,10 +2068,7 @@ class SimplexChatAdapter(AdapterContract):
                     # could write has landed by now, so the final unlink
                     # pass runs here and the tracking set it feeds narrows
                     # to the paths that failed removal.
-                    if not session.late_awaits and self._spill_reclaims:
-                        self._spill_reclaims = await asyncio.to_thread(
-                            self._unlink_spills
-                        )
+                    await self._narrow_spill_reclaims(session)
                     # Every record carries its own resolution holder, so a
                     # retried record reuses its resolved edit while later
                     # edits resolve as separate revisions.
@@ -2380,6 +2548,11 @@ class SimplexChatAdapter(AdapterContract):
         filename to the recipient instead of an opaque UUID. The file
         outlives the handoff until the start sweep proves native
         ownership passed; a failed write removes its own partial file.
+        The staged bytes and the entries that name them are synchronized
+        before the path is recorded: native acceptance is durable the
+        moment the send returns and the accepted handoff never
+        resubmits, so unsynchronized staging would let a crash restart
+        the transfer against a missing or truncated source.
         """
         root = Path(self.config.state_dir) / "attachments" / "snd" / uuid4().hex
         staging = root / _staged_filename(filename)
@@ -2390,7 +2563,9 @@ class SimplexChatAdapter(AdapterContract):
             )
             inflight.append(mkdir)
             await asyncio.shield(mkdir)
-            write = asyncio.create_task(asyncio.to_thread(staging.write_bytes, data))
+            write = asyncio.create_task(
+                asyncio.to_thread(_write_durable, staging, data)
+            )
             inflight.append(write)
             await asyncio.shield(write)
         except BaseException:

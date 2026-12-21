@@ -226,32 +226,36 @@ async def test_read_file_reports_gone_sources_as_missing(tmp_path: Path, monkeyp
     ) == {"outcome": "missing"}
 
 
-async def test_read_file_reports_an_unreadable_source_as_failed(tmp_path: Path):
+async def test_read_file_reports_an_unreadable_source_as_failed(
+    tmp_path: Path, monkeypatch
+):
     """An unreadable source fails instead of reporting a typed missing.
 
-    A source inside a directory without search permission still exists:
-    the read itself fails with EACCES, which is the owner's transient
-    ``failed`` classification — only a read that proves the source absent
-    reports the terminal ``missing`` verdict.
+    A source that exists but cannot be read fails with EACCES, which is
+    the owner's transient ``failed`` classification — only a read that
+    proves the source absent reports the terminal ``missing`` verdict.
+    The refusal is raised at the bounded read so the classification does
+    not depend on filesystem privileges.
     """
+    import medre.adapters.simplexchat.worker as worker_module
     from medre.adapters.simplexchat.worker import read_file
 
-    parent = tmp_path / "sealed"
-    parent.mkdir()
-    source = parent / "native.bin"
-    source.write_bytes(b"plain-bytes")
-    parent.chmod(0o000)
-    try:
-        result = await read_file(
-            FakeApi(),
-            path=str(source),
-            spill=str(tmp_path / "spill.bin"),
-            file_key=None,
-            file_nonce=None,
-            cap=1024,
-        )
-    finally:
-        parent.chmod(0o755)
+    # The classification is exercised through the bounded read directly:
+    # a filesystem refusal is indistinguishable from the same failure
+    # raised at the seam, and the monkeypatched read keeps the test
+    # independent of runner privileges (CAP_DAC_OVERRIDE ignores chmod).
+    def refused(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(worker_module, "_read_capped", refused)
+    result = await read_file(
+        FakeApi(),
+        path=str(tmp_path / "sealed" / "native.bin"),
+        spill=str(tmp_path / "spill.bin"),
+        file_key=None,
+        file_nonce=None,
+        cap=1024,
+    )
     assert result == {"outcome": "failed"}
 
 

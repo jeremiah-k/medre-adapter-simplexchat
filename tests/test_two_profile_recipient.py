@@ -27,7 +27,8 @@ spec.loader.exec_module(harness)
 def _campaign_environment() -> dict[str, str]:
     """Collect the operator-provided campaign environment, refusing gaps."""
     required = {
-        "MEDRE_SIMPLEX_TIER_SERVER": "local server address",
+        "MEDRE_SIMPLEX_TIER_SERVER": "local messaging server address",
+        "MEDRE_SIMPLEX_TIER_XFTP_SERVER": "local file server address",
         "MEDRE_SIMPLEX_TIER_CORE_COMMIT": "expected core revision",
         "MEDRE_SIMPLEX_TIER_PROVIDER_COMMIT": "expected provider revision",
         "MEDRE_SIMPLEX_TIER_ROOT": "private campaign directory",
@@ -45,7 +46,7 @@ def _campaign_environment() -> dict[str, str]:
 
 
 async def test_two_profile_local_recipient_tier(tmp_path):
-    """One campaign execution covers all four two-profile cases."""
+    """One campaign execution covers all five two-profile cases."""
     import secrets
 
     environment = _campaign_environment()
@@ -54,6 +55,7 @@ async def test_two_profile_local_recipient_tier(tmp_path):
     print(f"Private two-profile campaign: {run_path}")
     record, failures = await harness.run_campaign(
         server=environment["MEDRE_SIMPLEX_TIER_SERVER"],
+        xftp_server=environment["MEDRE_SIMPLEX_TIER_XFTP_SERVER"],
         root=run_path,
         expected_core_commit=environment["MEDRE_SIMPLEX_TIER_CORE_COMMIT"],
         expected_provider_commit=environment["MEDRE_SIMPLEX_TIER_PROVIDER_COMMIT"],
@@ -77,3 +79,11 @@ async def test_two_profile_local_recipient_tier(tmp_path):
     assert len(cases["native_quote_target"]["observations"]) == 1
     assert cases["restart_continuation"]["new_sends"] == 0
     assert cases["transient_worker_admission"]["journal_entry"] is not None
+    assert cases["file_transfer"]["received_file_protocol"] == "xftp"
+    assert (
+        cases["file_transfer"]["received_entry"]["file_sha256"]
+        == cases["file_transfer"]["sent_file_sha256"]
+    )
+    assert (
+        cases["file_transfer"]["oversize_refusal"]["unavailable_reason"] == "oversized"
+    )

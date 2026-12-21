@@ -100,6 +100,83 @@ async def test_completed_transfer_admits_verified_plaintext_bytes(tmp_path):
         await stopped(adapter)
 
 
+async def test_receive_scratch_cleanup_failure_keeps_the_admission(
+    tmp_path, monkeypatch
+):
+    """A refused scratch deletion cannot strand an admitted record.
+
+    Admission already succeeded when the at-rest copy is discarded, so a
+    failed unlink must not skip the processed-ID write: the record would
+    otherwise retry into the same failed unlink forever. The scratch file
+    stays behind under the state directory and the refusal is counted.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    at_rest = Path(tmp_path / "state" / "attachments" / "rcv" / "22-7")
+    await asyncio.to_thread(at_rest.parent.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(at_rest.write_bytes, PAYLOAD)
+    session.files_by_path[str(at_rest)] = PAYLOAD
+    real_unlink = Path.unlink
+
+    def refusing_unlink(self, missing_ok=False):
+        if self == at_rest:
+            raise PermissionError(1, "Operation not permitted", str(self))
+        return real_unlink(self, missing_ok=missing_ok)
+
+    await started(adapter, ctx)
+    try:
+        monkeypatch.setattr(Path, "unlink", refusing_unlink)
+        session.incoming_event(file_complete_event(22, path=str(at_rest)))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        # The admitted record is consumed despite the failed cleanup: the
+        # processed-ID write lands and the refusal never retries.
+        await wait_until(lambda: adapter.inbox.contains("group:1", 22))
+        assert adapter.inbound_scratch_cleanup_failures == 1
+        assert await asyncio.to_thread(at_rest.exists)
+    finally:
+        monkeypatch.undo()
+        await stopped(adapter)
+
+
+async def test_spill_cleanup_failure_cannot_mask_the_fetch_outcome(
+    tmp_path, monkeypatch
+):
+    """A refused spill deletion joins the reclaim set instead of raising.
+
+    The spill removal runs in the fetch's finally, including on the
+    deferral and oversized paths: an undeletable spill keeps being
+    reclaimed through the drain's tracked passes rather than masking the
+    outcome this fetch returned.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    at_rest = str(tmp_path / "state" / "attachments" / "rcv" / "23-7")
+    Path(at_rest).parent.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(Path(at_rest).write_bytes, b"z" * 2000)
+    session.files_by_path[at_rest] = b"z" * 2000
+    real_unlink = Path.unlink
+    spill_seen: list[Path] = []
+
+    def refusing_unlink(self, missing_ok=False):
+        if self.parent.name == "spill":
+            spill_seen.append(self)
+            raise PermissionError(1, "Operation not permitted", str(self))
+        return real_unlink(self, missing_ok=missing_ok)
+
+    await started(adapter, ctx)
+    try:
+        monkeypatch.setattr(Path, "unlink", refusing_unlink)
+        session.incoming_event(file_complete_event(23, path=at_rest))
+        await wait_until(lambda: ctx.admit_inbound.await_count == 1)
+        event, _, attachment = admitted_event(ctx)
+        descriptor = attachment_descriptor_from_event_payload(event.payload)
+        assert descriptor.unavailable_reason == "oversized"
+        assert attachment is None
+        assert spill_seen, "the spill removal was attempted"
+        assert adapter._spill_reclaims, "the refused spill stays tracked"
+    finally:
+        monkeypatch.undo()
+        await stopped(adapter)
+
+
 async def test_invitation_within_budget_accepts_then_reads(tmp_path):
     adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
     seed_transfer(session)
@@ -314,8 +391,11 @@ async def test_lying_declared_size_admits_oversized_from_the_capped_read(tmp_pat
     session.files_by_path[at_rest] = b"z" * 2000
     await started(adapter, ctx)
     try:
-        session.incoming_event(file_complete_event(32, path=at_rest))
+        # The seeded at-rest copy must exist before the completion is
+        # queued: the yield lets the adapter admit and delete the scratch
+        # before this probe runs, so the existence check belongs here.
         assert await asyncio.to_thread(Path(at_rest).exists)
+        session.incoming_event(file_complete_event(32, path=at_rest))
         await wait_until(lambda: ctx.admit_inbound.await_count == 1)
         event, _, attachment = admitted_event(ctx)
         assert attachment is None
@@ -557,6 +637,34 @@ async def test_cancelled_read_reclaims_a_late_spill_at_stop(tmp_path):
         await stopped(adapter)
 
 
+async def test_tracked_spill_survives_narrowing_while_its_writer_runs(tmp_path):
+    """A spill whose writer has not stopped stays tracked for later passes.
+
+    The outer transfer timeout can fire before the contained deadline
+    retires the read, while the session's late awaits are still empty:
+    a narrowing pass that ran then would unlink the not-yet-written
+    spill and drop the path from tracking, stranding the late plaintext
+    write. Narrowing waits for the writer to stop and, when it does,
+    reclaims the landed write and narrows the tracking to failures.
+    """
+    adapter, session, ctx = make_adapter(tmp_path, attachment_seam())
+    spill = tmp_path / "state" / "attachments" / "spill" / "late"
+    read_task: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    adapter._track_spill_writer(read_task, spill)
+    try:
+        await adapter._narrow_spill_reclaims(session)
+        assert adapter._spill_reclaims == {str(spill)}
+        read_task.set_result(None)
+        # The completion callback that unregisters the writer runs on the
+        # next loop turn.
+        await asyncio.sleep(0)
+        await adapter._narrow_spill_reclaims(session)
+        assert adapter._spill_reclaims == set()
+    finally:
+        if not read_task.done():
+            read_task.set_result(None)
+
+
 async def test_inbound_deadline_keeps_the_permit_until_the_read_stops(tmp_path):
     """A stalled contained read past the deadline still counts against the cap.
 
@@ -579,6 +687,10 @@ async def test_inbound_deadline_keeps_the_permit_until_the_read_stops(tmp_path):
         session.incoming_event(file_complete_event(37, path=str(at_rest)))
         await asyncio.wait_for(session.stall_read_started.wait(), 1)
         await wait_until(lambda: adapter.inbound_attachment_deferred == 1)
+        # The timed-out read stays tracked as an active spill writer, so
+        # a narrowing pass cannot drop its spill from tracking while the
+        # late write can still land.
+        assert adapter._active_spill_reads
         # The permit stays held while the stalled read runs: no
         # replacement transfer can start in its place.
         with pytest.raises(AttachmentTransferPermitTimeoutError):
@@ -597,6 +709,89 @@ async def test_inbound_deadline_keeps_the_permit_until_the_read_stops(tmp_path):
                 await asyncio.sleep(0.05)
     finally:
         await stopped(adapter)
+
+
+async def test_native_read_permit_releases_after_the_late_awaits_retire():
+    """The native reaper holds the permit while a retired read may run.
+
+    A contained deadline retires the call while the worker can still be
+    executing the read: the reaper releases the permit only once the
+    session's late awaits retire, so the cap keeps counting a read that
+    is still executing. A confirmed-dead worker releases immediately.
+    """
+    from types import SimpleNamespace
+
+    from medre.core.ingress.content import AttachmentTransferPermitTimeoutError
+
+    from medre.adapters.simplexchat.adapter import _release_after_native_read
+
+    seam = attachment_seam(transfer_timeout_seconds=0.05)
+    session = SimpleNamespace(
+        late_awaits={"stalled"}, failed=False, process=None, wake=asyncio.Event()
+    )
+    read_task: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    permit_cm = seam.permits.acquire()
+    await permit_cm.__aenter__()
+    reaper = asyncio.ensure_future(
+        _release_after_native_read(read_task, permit_cm, session)
+    )
+    try:
+        # A read whose containment already retired still occupies the cap.
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        session.late_awaits.clear()
+        read_task.set_result(None)
+        await asyncio.wait_for(reaper, 2)
+        async with seam.permits.acquire():
+            pass
+    finally:
+        session.late_awaits.clear()
+        if not read_task.done():
+            read_task.set_result(None)
+        await asyncio.wait_for(reaper, 2)
+
+    # The retirement wait is independent of read completion: a finished
+    # read whose late await has not retired yet still holds the permit,
+    # and only the await's retirement releases it.
+    done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    lingering = SimpleNamespace(
+        late_awaits={"late"}, failed=False, process=None, wake=asyncio.Event()
+    )
+    seam_mid = attachment_seam(transfer_timeout_seconds=0.05)
+    permit_cm_mid = seam_mid.permits.acquire()
+    await permit_cm_mid.__aenter__()
+    reaper_mid = asyncio.ensure_future(
+        _release_after_native_read(done, permit_cm_mid, lingering)
+    )
+    try:
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam_mid.permits.acquire():
+                pass
+        lingering.late_awaits.clear()
+        await asyncio.wait_for(reaper_mid, 2)
+        async with seam_mid.permits.acquire():
+            pass
+    finally:
+        lingering.late_awaits.clear()
+        await asyncio.wait_for(reaper_mid, 2)
+
+    # A confirmed-dead worker releases without waiting for retirement.
+    dead = SimpleNamespace(
+        late_awaits={"stuck"}, failed=True, process=None, wake=asyncio.Event()
+    )
+    seam2 = attachment_seam(transfer_timeout_seconds=0.05)
+    finished: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    finished.set_result(None)
+    permit_cm2 = seam2.permits.acquire()
+    await permit_cm2.__aenter__()
+    reaper2 = asyncio.ensure_future(
+        _release_after_native_read(finished, permit_cm2, dead)
+    )
+    await asyncio.wait_for(reaper2, 2)
+    async with seam2.permits.acquire():
+        pass
 
 
 async def test_inbound_cancellation_keeps_the_read_permit(tmp_path):

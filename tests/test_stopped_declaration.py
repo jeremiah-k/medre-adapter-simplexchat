@@ -95,6 +95,68 @@ def test_cache_directory_is_never_selected(tmp_path):
     assert any("disposable" in note for note in coverage.notes)
 
 
+def _handoff_ledger(path: Path, staged_paths: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute(
+            "CREATE TABLE handoffs (outbox TEXT NOT NULL, attempt INTEGER NOT NULL,"
+            " request TEXT NOT NULL, native_id TEXT, staged_path TEXT,"
+            " PRIMARY KEY(outbox, attempt))"
+        )
+        for staged_path in staged_paths:
+            connection.execute(
+                "INSERT INTO handoffs VALUES('outbox', 1, '[]', NULL, ?)",
+                (staged_path,),
+            )
+
+
+def test_missing_staged_source_refuses_capture(tmp_path):
+    """Capture refuses a ledger-named source it cannot select.
+
+    An accepted handoff bars resubmission, so a capture whose declared
+    state omits a source the ledger still names would restore a profile
+    that can neither finish that transfer nor send again: the coverage
+    refuses loudly instead of silently omitting the required file.
+    """
+    missing = tmp_path / "attachments" / "snd" / "cafe" / "report.bin"
+    _handoff_ledger(tmp_path / "handoffs.sqlite", [str(missing)])
+    coverage = declaration().coverage(_settings(tmp_path), adapter_id="main")
+    assert coverage.state_class == "unsupported"
+    assert coverage.files == ()
+    assert any(
+        "no longer exist" in note and "report.bin" in note for note in coverage.notes
+    )
+    assert any("repair or clear" in note for note in coverage.notes)
+
+
+def test_uri_hostile_state_dir_still_cross_checks_the_ledger(tmp_path):
+    """A state directory needing URI percent-encoding still cross-checks.
+
+    The ledger opens through a percent-encoded file URI: characters a URI
+    reserves (`?`, `#`, `%`, spaces) in the state directory's name neither
+    fail the read nor degrade it into a false unreadable-ledger refusal —
+    the missing staged source the ledger names stays the refusal's
+    subject.
+    """
+    root = tmp_path / "state dir#with?special%chars"
+    root.mkdir(parents=True)
+    missing = root / "attachments" / "snd" / "cafe" / "report.bin"
+    _handoff_ledger(root / "handoffs.sqlite", [str(missing)])
+    coverage = declaration().coverage(_settings(root), adapter_id="main")
+    assert coverage.state_class == "unsupported"
+    assert any(
+        "no longer exist" in note and "report.bin" in note for note in coverage.notes
+    )
+
+
+def test_present_staged_source_stays_selected(tmp_path):
+    staged = _write(tmp_path / "attachments" / "snd" / "cafe" / "report.bin")
+    _handoff_ledger(tmp_path / "handoffs.sqlite", [str(staged)])
+    coverage = declaration().coverage(_settings(tmp_path), adapter_id="main")
+    assert coverage.state_class == "file_backed"
+    assert any(item.path == staged for item in coverage.files)
+
+
 def test_missing_configuration_is_unsupported_not_empty(tmp_path):
     coverage = declaration().coverage(
         _settings(tmp_path, database_prefix=""), adapter_id="main"
