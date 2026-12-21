@@ -71,9 +71,11 @@ class FakeSimplexChatAdapter(SimplexChatAdapter):
             # live-tier behavior; content is never fabricated.
             descriptor = attachment_descriptor_from_event_payload(result.payload)
             if descriptor is None or not descriptor.retained:
+                reason = (
+                    descriptor.unavailable_reason if descriptor is not None else None
+                )
                 raise AdapterPermanentError(
-                    "attachment_unavailable:"
-                    + (descriptor.unavailable_reason if descriptor else "not_retained")
+                    f"attachment_unavailable:{reason or 'not_retained'}"
                 )
             seam = self.ctx.attachments if self.ctx is not None else None
             if seam is None or not seam.policy.enabled:

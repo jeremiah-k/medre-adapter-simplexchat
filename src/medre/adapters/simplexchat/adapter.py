@@ -183,8 +183,9 @@ _PENDING_ADMISSION_LIMIT = 256
 def _file_status(native_file: Any) -> str | None:
     """Return one CIFile's transfer status tag, or ``None`` when unshaped."""
     status = native_file.get("fileStatus") if isinstance(native_file, Mapping) else None
-    if isinstance(status, Mapping) and isinstance(status.get("type"), str):
-        return status["type"]
+    if isinstance(status, Mapping):
+        tag = status.get("type")
+        return tag if isinstance(tag, str) else None
     return None
 
 
@@ -1557,7 +1558,8 @@ class SimplexChatAdapter(AdapterContract):
                 None,
                 discard,
             )
-        if self.ctx is None or self.ctx.admit_inbound is None:
+        session = self.session
+        if self.ctx is None or self.ctx.admit_inbound is None or session is None:
             self.inbound_attachment_unavailable += 1
             return self._event_with_unavailable(event, "not_retained"), None, discard
         if provenance == "history":
@@ -1584,7 +1586,7 @@ class SimplexChatAdapter(AdapterContract):
         try:
             async with seam.permits.acquire():
                 reply = await asyncio.wait_for(
-                    self.session.call(
+                    session.call(
                         "read_file",
                         path=source_path,
                         spill=str(spill),

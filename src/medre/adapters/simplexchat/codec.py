@@ -23,7 +23,9 @@ _FILE_CONTENT_KINDS = {
 }
 
 
-def _file_identity(native_file: Any, content_type: Any):
+def _file_identity(
+    native_file: Any, content_type: Any
+) -> tuple[int, str, int, str] | None:
     """Return one received file carrier's identity tuple, or ``None``.
 
     Validates the fields every canonical file event needs — usable id,
@@ -34,13 +36,17 @@ def _file_identity(native_file: Any, content_type: Any):
     if not isinstance(native_file, Mapping):
         return None
     file_id = native_file.get("fileId")
-    if type(file_id) is not int or not 1 <= file_id <= 2**63 - 1:
+    if (
+        isinstance(file_id, bool)
+        or not isinstance(file_id, int)
+        or not 1 <= file_id <= 2**63 - 1
+    ):
         return None
     file_name = native_file.get("fileName")
     if not isinstance(file_name, str) or not file_name:
         return None
     file_size = native_file.get("fileSize")
-    if type(file_size) is not int or file_size < 0:
+    if isinstance(file_size, bool) or not isinstance(file_size, int) or file_size < 0:
         return None
     if not isinstance(content_type, str):
         content_type = ""
@@ -246,7 +252,7 @@ class SimplexChatCodec:
         if type(item_id) is not int or not 1 <= item_id <= 2**63 - 1:
             return None
         kind = self.mutation_kind(meta)
-        completed: tuple[int, str, int, str, str] | None = None
+        completed: tuple[int, str, int, str | None, str] | None = None
         deleted = kind == "deleted"
         timestamp_source: object = meta.get("itemTs")
         if created_replay and kind == "edited":
