@@ -458,10 +458,14 @@ class NativeSession:
                     newest = row
             if newest is None:
                 return {"outcome": "unverified"}
+            # The worker returns the verified item's CIFile with every
+            # lookup, so a seeded file-bearing row must not decay to a
+            # file-less reply here: the staged-send sweep would take its
+            # file-less release branch instead of keeping the source.
             return {
                 "outcome": "verified",
                 "version": deepcopy(newest),
-                "file": None,
+                "file": deepcopy(live.get("file")) if live is not None else None,
             }
         if op == "send":
             self.sent.append(args)
