@@ -97,9 +97,9 @@ verified in the active profile and conversation. Missing, deleted or
 mismatched parents retain readable fallback.
 
 Native file transfers ride the same worker session as text: incoming files
-are accepted under the runtime attachment policy, completed transfers are
-decoded with their verified bytes, and retained files are sent back through
-the same policy on delivery. Threads remain fallback; edits, deletions,
+are accepted under the runtime attachment policy (`attachments.enabled`),
+completed transfers are decoded with their verified bytes, and retained
+files are sent back through the same policy on delivery. Threads remain fallback; edits, deletions,
 reactions, typing, and puppeting are not advertised. Received control items,
 sent echoes, blocked members, live partial messages, and private support
 chats are excluded.
