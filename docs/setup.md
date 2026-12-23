@@ -16,9 +16,10 @@ each names the SimpleX instance `simplexchat_bridge`.
   the lock until it exits. Unrelated SimpleX clients do not honor this lock
   and must not open the profile concurrently. The profile is dedicated to one
   adapter instance and one active native user.
-- Pick one `--adapter` ID (the examples use `sx`) and, when overriding
-  storage, one `--database-prefix`. Use the same selection for setup and
-  runtime.
+- Pick one `--adapter` ID and, when overriding storage, one
+  `--database-prefix`. Use the same selection for setup and runtime. The
+  command examples below use `sx`; the shipped bridge example files use
+  `simplexchat_bridge`.
 - The official SDK downloads its native library on first initialization;
   `libs_dir` selects an existing official native library directory instead.
   Adapter CI qualifies Linux x86-64; other SDK platforms need their own
