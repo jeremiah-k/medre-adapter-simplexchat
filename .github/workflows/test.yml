@@ -120,7 +120,7 @@ jobs:
           .core/.venv/bin/python -I -c "from importlib.metadata import distribution; s = next(e for e in distribution('medre-adapter-simplexchat').entry_points if e.group == 'medre.adapters').load()(); assert s.transport == 'simplexchat'; assert s.config.load().__module__ == 'medre.adapters.simplexchat.config'"
       - name: Upload provider coverage
         if: ${{ !cancelled() && matrix.python == '3.13' }}
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage-${{ matrix.mode }}.xml
@@ -128,7 +128,7 @@ jobs:
           fail_ci_if_error: false
       - name: Upload provider test results
         if: ${{ !cancelled() && matrix.python == '3.13' }}
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: junit-${{ matrix.mode }}.xml
