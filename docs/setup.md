@@ -5,9 +5,10 @@ conversations through the official Python client and an owned native worker.
 Groups are the primary qualified workflow. Each instance uses a dedicated
 profile. This guide is the adapter-owned setup reference: prerequisites,
 provisioning, configuration, verification, options, and troubleshooting.
-Complete copy-and-edit bridge files pairing SimpleX Chat with every other
-transport live in [bridge configuration examples](../examples/README.md);
-each names the SimpleX instance `simplexchat_bridge`.
+Complete copy-and-edit bridge files pairing SimpleX Chat with Meshtastic,
+MeshCore, Bitchat, LXMF, Matrix, and Chatmail live in
+[bridge configuration examples](../examples/README.md); each names the
+SimpleX instance `simplexchat_bridge`.
 
 ## Before you begin
 

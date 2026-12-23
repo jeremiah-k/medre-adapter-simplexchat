@@ -4,7 +4,8 @@ The SimpleX Chat adapter for [MEDRE](https://github.com/jeremiah-k/medre).
 
 Use the [setup guide](docs/setup.md) for the setup and verification sequence,
 and the [bridge configuration examples](examples/README.md) for complete
-copy-and-edit bridge files pairing this adapter with the other transports.
+copy-and-edit bridge files pairing this adapter with Meshtastic, MeshCore,
+Bitchat, LXMF, Matrix, and Chatmail.
 
 ## Install
 
