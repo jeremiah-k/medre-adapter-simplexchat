@@ -5,6 +5,10 @@ conversations through the official Python client and an owned native worker.
 Groups are the primary qualified workflow. Each instance uses a dedicated
 profile. This guide is the adapter-owned setup reference: prerequisites,
 provisioning, configuration, verification, options, and troubleshooting.
+Complete copy-and-edit bridge files pairing SimpleX Chat with Meshtastic,
+MeshCore, Bitchat, LXMF, Matrix, and Chatmail live in
+[bridge configuration examples](../examples/README.md); each names the
+SimpleX instance `simplexchat_bridge`.
 
 ## Before you begin
 
@@ -13,9 +17,10 @@ provisioning, configuration, verification, options, and troubleshooting.
   the lock until it exits. Unrelated SimpleX clients do not honor this lock
   and must not open the profile concurrently. The profile is dedicated to one
   adapter instance and one active native user.
-- Pick one `--adapter` ID (the examples use `sx`) and, when overriding
-  storage, one `--database-prefix`. Use the same selection for setup and
-  runtime.
+- Pick one `--adapter` ID and, when overriding storage, one
+  `--database-prefix`. Use the same selection for setup and runtime. The
+  command examples below use `sx`; the shipped bridge example files use
+  `simplexchat_bridge`.
 - The official SDK downloads its native library on first initialization;
   `libs_dir` selects an existing official native library directory instead.
   Adapter CI qualifies Linux x86-64; other SDK platforms need their own
@@ -136,8 +141,7 @@ This example configures only one adapter. A bridge needs two enabled adapter
 instances with explicit route legs: add the second instance first (see
 [Verify](#verify)), then build the routes with `medre config bridge`.
 
-Complete bridge files pairing SimpleX Chat with the other transports live
-in [bridge configuration examples](../examples/README.md); each carries
+The bridge examples linked at the top of this guide carry
 `runtime.adapter_start_timeout_seconds: 120` for the native session's
 startup budget.
 

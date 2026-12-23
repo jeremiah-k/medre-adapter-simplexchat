@@ -2,7 +2,10 @@
 
 The SimpleX Chat adapter for [MEDRE](https://github.com/jeremiah-k/medre).
 
-Use the [setup guide](docs/setup.md) for the setup and verification sequence.
+Use the [setup guide](docs/setup.md) for the setup and verification sequence,
+and the [bridge configuration examples](examples/README.md) for complete
+copy-and-edit bridge files pairing this adapter with Meshtastic, MeshCore,
+Bitchat, LXMF, Matrix, and Chatmail.
 
 ## Install
 
@@ -42,8 +45,9 @@ requests and catalogs retain their sources. See the
 Setup proceeds in stages: prerequisites, explicit provisioning commands, then
 configuration and verification. Stop MEDRE before profile commands: MEDRE
 commands exclusively lock the profile and must not race a running relay. Pick
-one `--adapter` ID (the examples use `sx`) and reuse the same selection for
-setup and runtime.
+one `--adapter` ID and reuse the same selection for setup and runtime; the
+command examples below use `sx`, and the shipped bridge example files use
+`simplexchat_bridge`.
 
 Provisioning always contacts the native service; initialization is explicit
 and starting MEDRE does not silently create a SimpleX identity. `medre config
