@@ -5,6 +5,9 @@ conversations through the official Python client and an owned native worker.
 Groups are the primary qualified workflow. Each instance uses a dedicated
 profile. This guide is the adapter-owned setup reference: prerequisites,
 provisioning, configuration, verification, options, and troubleshooting.
+Complete copy-and-edit bridge files pairing SimpleX Chat with every other
+transport live in [bridge configuration examples](../examples/README.md);
+each names the SimpleX instance `simplexchat_bridge`.
 
 ## Before you begin
 
@@ -136,8 +139,7 @@ This example configures only one adapter. A bridge needs two enabled adapter
 instances with explicit route legs: add the second instance first (see
 [Verify](#verify)), then build the routes with `medre config bridge`.
 
-Complete bridge files pairing SimpleX Chat with the other transports live
-in [bridge configuration examples](../examples/README.md); each carries
+The bridge examples linked at the top of this guide carry
 `runtime.adapter_start_timeout_seconds: 120` for the native session's
 startup budget.
 
