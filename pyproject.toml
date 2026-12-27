@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 classifiers = ["Typing :: Typed"]
-dependencies = ["medre>=0.3.1", "simplex-chat==7.1.3"]
+dependencies = ["medre>=0.3.1", "simplex-chat==7.2.1"]
 
 [project.urls]
 Repository = "https://github.com/jeremiah-k/medre-adapter-simplexchat"
